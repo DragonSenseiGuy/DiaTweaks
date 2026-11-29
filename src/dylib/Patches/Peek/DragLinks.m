@@ -15,8 +15,10 @@ static const CGFloat DPZoneGap = 24, DPZoneReach = 20, DPZoneRoom = 90;
 @property (nonatomic) BOOL hovered;
 @end
 
-static NSPanel *DPZonePanel;
+static NSPanel *DPZonePanel, *DPZoneLeaving;
 static NSTimer *DPZoneRelease;
+static NSUInteger DPZoneTurn;
+NSTimeInterval DPPeekDragZoneFade = 0.35;
 
 static NSImage *DPZoneIcon(NSColor *color) {
     NSImageSymbolConfiguration *config = [[NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightSemibold]
@@ -28,11 +30,10 @@ static void DPZoneSpring(CALayer *layer, NSString *keyPath, id to, CFTimeInterva
     CASpringAnimation *spring = DPPeekSpring(keyPath, response, damping);
     spring.fromValue = [(layer.presentationLayer ?: layer) valueForKeyPath:keyPath];
     spring.toValue = to;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [layer setValue:to forKeyPath:keyPath];
-    [layer addAnimation:spring forKey:keyPath];
-    [CATransaction commit];
+    DPWithoutAnimation(^{
+        [layer setValue:to forKeyPath:keyPath];
+        [layer addAnimation:spring forKey:keyPath];
+    });
 }
 
 @implementation DPPeekZone
@@ -96,11 +97,10 @@ static void DPZoneSpring(CALayer *layer, NSString *keyPath, id to, CFTimeInterva
 
 - (void)appear:(BOOL)shown {
     if (shown) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        self.card.opacity = 0;
-        [self.card setValue:@0.65 forKeyPath:@"transform.scale"];
-        [CATransaction commit];
+        DPWithoutAnimation(^{
+            self.card.opacity = 0;
+            [self.card setValue:@0.65 forKeyPath:@"transform.scale"];
+        });
     }
     DPZoneSpring(self.card, @"transform.scale", shown ? @1 : @0.65, 0.21, 0.66);
     DPZoneSpring(self.card, @"opacity", shown ? @1 : @0, shown ? 0.21 : 0.15, shown ? 0.66 : 1);
@@ -113,11 +113,10 @@ static void DPZoneSpring(CALayer *layer, NSString *keyPath, id to, CFTimeInterva
     spring.additive = YES;
     spring.fromValue = [NSValue valueWithPoint:NSMakePoint(from.x - to.x, from.y - to.y)];
     spring.toValue = [NSValue valueWithPoint:NSZeroPoint];
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    self.card.position = to;
-    [self.card addAnimation:spring forKey:nil];
-    [CATransaction commit];
+    DPWithoutAnimation(^{
+        self.card.position = to;
+        [self.card addAnimation:spring forKey:nil];
+    });
 }
 
 - (void)setHovered:(BOOL)hovered {
@@ -164,45 +163,67 @@ static void DPZoneSpring(CALayer *layer, NSString *keyPath, id to, CFTimeInterva
 
 @end
 
-static void DPHideZone(void) {
+void DPPeekHideDragZone(void) {
     NSPanel *panel = DPZonePanel;
     if (!panel) return;
     DPZonePanel = nil;
     [DPZoneRelease invalidate];
     DPZoneRelease = nil;
     [(DPPeekZone *)panel.contentView appear:NO];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    DPZoneLeaving = panel;
+    NSUInteger turn = ++DPZoneTurn;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(DPPeekDragZoneFade * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (turn != DPZoneTurn) return;
+        DPZoneLeaving = nil;
         [panel.parentWindow removeChildWindow:panel];
         [panel orderOut:nil];
     });
 }
 
-void DPPeekHideDragZone(void) { DPHideZone(); }
+// A drag begun while the last zone is still fading out takes that panel over instead of stacking a second one.
+static NSPanel *DPZoneReusable(NSWindow *window) {
+    NSPanel *panel = DPZoneLeaving;
+    DPZoneLeaving = nil;
+    DPZoneTurn++;
+    if (panel && panel.parentWindow == window) return panel;
+    [panel.parentWindow removeChildWindow:panel];
+    [panel orderOut:nil];
+    return nil;
+}
 
 static void DPShowZone(NSWindow *window, NSPoint pointer) {
     if (!window) return;
-    DPHideZone();
+    DPPeekHideDragZone();
     CGFloat above = pointer.y + DPZoneGap + DPZoneCard.height / 2, below = pointer.y - DPZoneGap - DPZoneCard.height / 2;
     CGFloat y = above + DPZoneCard.height / 2 < NSMaxY([window convertRectToScreen:window.contentLayoutRect]) ? above : below;
     NSSize size = NSMakeSize(DPZoneCard.width + 2 * DPZoneRoom, DPZoneCard.height + 2 * DPZoneRoom);
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(pointer.x - size.width / 2, y - size.height / 2, size.width, size.height)
-                                                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                                  backing:NSBackingStoreBuffered
-                                                    defer:NO];
-    panel.opaque = NO;
-    panel.backgroundColor = NSColor.clearColor;
-    panel.hasShadow = NO;
-    panel.releasedWhenClosed = NO;
-    panel.appearance = window.effectiveAppearance;
-    DPPeekZone *zone = [[DPPeekZone alloc] initWithFrame:(NSRect){NSZeroPoint, size} appearance:window.effectiveAppearance];
+    NSRect frame = NSMakeRect(pointer.x - size.width / 2, y - size.height / 2, size.width, size.height);
+    NSPanel *panel = DPZoneReusable(window);
+    DPPeekZone *zone = (DPPeekZone *)panel.contentView;
+    if (panel) {
+        [panel setFrame:frame display:NO];
+        [zone setHovered:NO];
+        [zone pull:CGPointZero];
+    } else {
+        panel = [[NSPanel alloc] initWithContentRect:frame
+                                           styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                             backing:NSBackingStoreBuffered
+                                               defer:NO];
+        panel.opaque = NO;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.hasShadow = NO;
+        panel.releasedWhenClosed = NO;
+        panel.appearance = window.effectiveAppearance;
+        zone = [[DPPeekZone alloc] initWithFrame:(NSRect){NSZeroPoint, size} appearance:window.effectiveAppearance];
+        panel.contentView = zone;
+        [window addChildWindow:panel ordered:NSWindowAbove];
+    }
     zone.link = pointer;
-    panel.contentView = zone;
-    [window addChildWindow:panel ordered:NSWindowAbove];
     [zone appear:YES];
     DPZonePanel = panel;
     // A drop elsewhere ends the session only after the drag image slides home, so hide on release.
     DPZoneRelease = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *timer) {
-        if (!(NSEvent.pressedMouseButtons & 1)) DPHideZone();
+        if (!(NSEvent.pressedMouseButtons & 1)) DPPeekHideDragZone();
     }];
     [NSRunLoop.mainRunLoop addTimer:DPZoneRelease forMode:NSRunLoopCommonModes];
 }
@@ -210,14 +231,14 @@ static void DPShowZone(NSWindow *window, NSPoint pointer) {
 static NSDraggingSession *DPPage_beginDrag(NSView *self, SEL _cmd, NSArray<NSDraggingItem *> *items, NSEvent *event, id source) {
     NSDraggingSession *session = DPCallOriginal(DPPage_beginDrag, self, items, event, source);
     NSURL *url = DPPeek.on && DPPeekDragLinks.on ? [NSURL URLFromPasteboard:session.draggingPasteboard] : nil;
-    if (!DPPeekIsWeb(url)) return session;
+    if (!DPIsWebURL(url)) return session;
     DPShowZone(self.window, [self.window convertPointToScreen:event.locationInWindow]);
     return session;
 }
 
 static void DPPage_dragEnded(NSView *self, SEL _cmd, NSDraggingSession *session, NSPoint point, NSDragOperation operation) {
     DPCallOriginal(DPPage_dragEnded, self, session, point, operation);
-    DPHideZone();
+    DPPeekHideDragZone();
 }
 
 static void DPInstallPeekDragLinks(void) {
@@ -226,7 +247,7 @@ static void DPInstallPeekDragLinks(void) {
 }
 
 static void DPApplyPeekDragLinks(DPPatch *patch) {
-    if (!patch->on) DPHideZone();
+    if (!patch->on) DPPeekHideDragZone();
 }
 
 DP_PATCH(DPPeekDragLinks) {

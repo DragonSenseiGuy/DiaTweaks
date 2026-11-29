@@ -12,7 +12,10 @@ DPPeekCard *DPPeekCardIn(NSWindow *window) {
 @implementation DPPeekCard
 - (NSRect)cardFrame { return self.bounds; }
 - (void)close:(DPPeekExit)exit { [self removeFromSuperview]; }
-- (void)handOver { [self removeFromSuperview]; }
+- (void)handOverTo:(NSView *)destination attach:(void (^)(void))attach {
+    [self removeFromSuperview];
+    if (attach) attach();
+}
 - (void)setOriginVisible:(BOOL)visible { self.hidden = !visible; }
 @end
 
@@ -32,6 +35,17 @@ DPPeekCard *DPPeekCardIn(NSWindow *window) {
 @end
 
 #import "Patches/Peek/Cursor.m"
+
+static int hitTests;
+
+@interface CountingCover : NSView
+@end
+@implementation CountingCover
+- (NSView *)hitTest:(NSPoint)point {
+    hitTests++;
+    return [super hitTest:point];
+}
+@end
 
 static RenderWidgetHostViewCocoa *Page(NSView *parent, NSRect frame) {
     RenderWidgetHostViewCocoa *page = [[RenderWidgetHostViewCocoa alloc] initWithFrame:frame];
@@ -66,6 +80,15 @@ int main(void) {
         NSCAssert(!peek.shouldChangeCurrentCursor, @"toolbar above Peek keeps its own cursor");
         pointer = NSMakePoint(50, 50);
         NSCAssert(under.shouldChangeCurrentCursor, @"uncovered panes retain cursor updates");
+        CountingCover *sidebar = [[CountingCover alloc] initWithFrame:NSMakeRect(0, 0, 90, 600)];
+        [window.contentView addSubview:sidebar];
+        hitTests = 0;
+        for (int i = 0; i < 20; i++) NSCAssert(under.shouldChangeCurrentCursor, @"outside the card the page keeps Chromium's answer");
+        NSCAssert(hitTests == 0, @"a pointer outside the card skips the window-wide hit test, got %d", hitTests);
+        pointer = NSMakePoint(300, 300);
+        NSCAssert(!under.shouldChangeCurrentCursor && peek.shouldChangeCurrentCursor && hitTests > 0, @"inside the card the front page still decides");
+        [sidebar removeFromSuperview];
+        pointer = NSMakePoint(50, 50);
         [under addCursorRect:under.bounds cursor:NSCursor.IBeamCursor];
         CGFloat area = 0;
         for (NSValue *value in under.rects) {
@@ -77,7 +100,6 @@ int main(void) {
         [peek addCursorRect:peek.bounds cursor:NSCursor.pointingHandCursor];
         NSCAssert(peek.rects.count == 1 && NSEqualRects(peek.rects[0].rectValue, peek.bounds), @"Peek keeps its renderer cursor rectangles");
 
-        // Hidden background Peek card (Tab A parked while Tab B is active) must NEVER steal cursor updates or register cursor rects!
         card.hidden = YES;
         [under.rects removeAllObjects];
         [peek.rects removeAllObjects];
@@ -89,7 +111,6 @@ int main(void) {
         [peek addCursorRect:peek.bounds cursor:NSCursor.pointingHandCursor];
         NSCAssert(peek.rects.count == 0, @"hidden Peek registers zero cursor rectangles");
 
-        // Tab B opens its own Peek P2 while Tab A's P1 remains hidden!
         DPPeekCard *card2 = [[DPPeekCard alloc] initWithFrame:NSMakeRect(100, 100, 600, 400)];
         [window.contentView addSubview:card2];
         RenderWidgetHostViewCocoa *peek2 = Page(card2, NSMakeRect(50, 50, 500, 300));

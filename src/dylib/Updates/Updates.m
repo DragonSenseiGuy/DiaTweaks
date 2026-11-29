@@ -1,10 +1,19 @@
 #import "Updates/Updates.h"
+#import "SafeMode/SafeMode.h"
+#include <sys/stat.h>
 #include <sys/xattr.h>
 
 NSString *const DPDia = @"dia", *const DPTweaks = @"tweaks";
 NSNotificationName const DPUpdatesDidChangeNotification = @"DPUpdatesDidChange";
 
 NSString *DPPartName(NSString *part) { return [part isEqual:DPDia] ? @"Dia" : @"DiaTweaks"; }
+
+static NSArray<NSString *> *DPParts(void) {
+    static NSArray<NSString *> *parts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ parts = @[ DPDia, DPTweaks ]; });
+    return parts;
+}
 
 static NSString *DPSupport(NSString *name) {
     return [DPAppSupport(@"DiaPatches") stringByAppendingPathComponent:name];
@@ -14,30 +23,36 @@ static NSTask *DPCLITask(NSArray<NSString *> *args) {
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:DPSupport(@"bin/diapatch")];
     task.arguments = args;
+    task.standardInput = NSFileHandle.fileHandleWithNullDevice;
     return task;
 }
 
-static BOOL DPLaunchCLI(NSArray<NSString *> *args) { return [DPCLITask(args) launchAndReturnError:nil]; }
+static BOOL DPLaunchCLI(NSArray<NSString *> *args) {
+    NSTask *task = DPCLITask(args);
+    task.standardOutput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    return [task launchAndReturnError:nil];
+}
 
-static NSUserDefaults *DPUpdateDefaults(void) {
-    static NSUserDefaults *defaults;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ defaults = [[NSUserDefaults alloc] initWithSuiteName:@"com.diapatches"]; });
-    return defaults;
+static NSDictionary *DPUpdateEntry(NSDictionary *found, NSString *part) {
+    id entry = found[part];
+    return [entry isKindOfClass:NSDictionary.class] ? entry : nil;
 }
 
 BOOL DPIsLocalBuild(NSString *part) {
-    return [part isEqual:DPTweaks] && ![[NSDictionary dictionaryWithContentsOfFile:DPSupport(@"release.plist")][@"tag"] isKindOfClass:NSString.class];
+    static BOOL local;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ local = ![[NSDictionary dictionaryWithContentsOfFile:DPSupport(@"release.plist")][@"tag"] isKindOfClass:NSString.class]; });
+    return local && [part isEqual:DPTweaks];
 }
 
 static NSString *DPAutoKey(NSString *part) { return [part isEqual:DPDia] ? @"autoUpdateDia" : @"autoUpdateTweaks"; }
 
 DPAutoLevel DPAutoLevelOf(NSString *part) {
-    id level = [DPUpdateDefaults() objectForKey:DPAutoKey(part)];
+    id level = [DPSettingsDefaults() objectForKey:DPAutoKey(part)];
     return level ? MIN(MAX([level integerValue], DPAutoOff), DPAutoInstall) : DPAutoInstall;
 }
 
-void DPSetAutoLevel(NSString *part, DPAutoLevel level) { [DPUpdateDefaults() setInteger:level forKey:DPAutoKey(part)]; }
+void DPSetAutoLevel(NSString *part, DPAutoLevel level) { [DPSettingsDefaults() setInteger:level forKey:DPAutoKey(part)]; }
 
 static NSString *DPReasonIn(NSData *data) {
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
@@ -79,6 +94,7 @@ void DPRunCLI(NSArray<NSString *> *args, void (^completion)(NSString *output)) {
 }
 
 void DPHandOffAndQuit(NSArray<NSString *> *args) {
+    if (DPHandedOff) return;
     if (!DPLaunchCLI([args arrayByAddingObjectsFromArray:@[@"--wait", @(getpid()).stringValue, @"--relaunch"]])) return;
     DPHandedOff = YES;
     [NSApp terminate:nil];
@@ -92,6 +108,7 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
     NSTimer *_progress;
     NSDictionary *_found;
     NSMutableDictionary<NSString *, id> *_pretend;
+    CFTimeInterval _lastAutoCheck;
 }
 
 + (instancetype)shared {
@@ -119,11 +136,20 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
     _checking = YES;
     [self changed];
     DPRunCLI(@[@"check", @"--json"], ^(NSString *output) {
-        id found = output ? [NSJSONSerialization JSONObjectWithData:[output dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
-        self->_found = [found isKindOfClass:NSDictionary.class] ? found : nil;
-        for (NSString *part in @[DPDia, DPTweaks])
+        NSData *json = [output dataUsingEncoding:NSUTF8StringEncoding];
+        id raw = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:nil] : nil;
+        NSMutableDictionary *parsed = nil;
+        if ([raw isKindOfClass:NSDictionary.class]) {
+            parsed = [NSMutableDictionary new];
+            for (NSString *part in DPParts()) {
+                NSDictionary *entry = DPUpdateEntry(raw, part);
+                if (entry) parsed[part] = entry;
+            }
+        }
+        self->_found = parsed;
+        for (NSString *part in DPParts())
             if ([self staged:part]) [self->_failed removeObjectForKey:part];
-        NSString *unpatchable = self->_found[DPDia][@"unpatchable"];
+        NSString *unpatchable = DPUpdateEntry(self->_found, DPDia)[@"unpatchable"];
         if ([unpatchable isKindOfClass:NSString.class]) {
             if (!self->_failed[DPDia] && !self->_whenDownloaded[DPDia]) self->_failed[DPDia] = self->_unpatchable = unpatchable;
         } else if (self->_unpatchable && [self->_failed[DPDia] isEqualToString:self->_unpatchable]) {
@@ -144,13 +170,29 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
     });
 }
 
+- (void)checkAutomatically:(void (^)(void))done {
+    if (DPPaused || DPSafeMode || DPPausedAtLaunch) {
+        if (done) done();
+        return;
+    }
+    // Home asks on every visit and launch asks once, so one check a minute covers both.
+    CFTimeInterval now = CACurrentMediaTime();
+    if (_lastAutoCheck && now - _lastAutoCheck < 60) {
+        if (_checking && done) [_checked addObject:[done copy]];
+        else if (done) done();
+        return;
+    }
+    _lastAutoCheck = now;
+    [self check:done];
+}
+
 - (NSDictionary *)found {
     if (!_pretend.count) return _found;
     NSMutableDictionary *found = [_found mutableCopy] ?: [NSMutableDictionary new];
     for (NSString *part in _pretend) {
         BOOL dia = [part isEqual:DPDia], staged = [_pretend[part] isEqual:@"staged"];
         NSString *latest = dia ? @"1.56.0 (90000)" : @"v1.1.0";
-        NSMutableDictionary *entry = [found[part] ?: @{} mutableCopy];
+        NSMutableDictionary *entry = [DPUpdateEntry(found, part) ?: @{} mutableCopy];
         [entry addEntriesFromDictionary:@{
             @"latest" : latest, @"available" : @(!staged), @"staged" : staged ? latest : NSNull.null,
             @"size" : dia ? @704038560 : @960161,
@@ -163,13 +205,17 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
 
 - (NSString *)checkProblem {
     NSMutableArray<NSString *> *names = [NSMutableArray new];
-    for (NSString *part in @[DPDia, DPTweaks])
-        if ([_found[part][@"error"] isKindOfClass:NSString.class]) [names addObject:DPPartName(part)];
-    return names.count == 2 ? @"Couldn’t check for updates" : names.count ? [NSString stringWithFormat:@"Couldn’t check for %@ updates", names[0]] : nil;
+    for (NSString *part in DPParts())
+        if ([DPUpdateEntry(_found, part)[@"error"] isKindOfClass:NSString.class]) [names addObject:DPPartName(part)];
+    if (names.count == 2) return @"Couldn’t check for updates";
+    return names.count ? [NSString stringWithFormat:@"Couldn’t check for %@ updates", names[0]] : nil;
 }
 
-- (BOOL)available:(NSString *)part { return [self.found[part][@"available"] boolValue]; }
-- (BOOL)staged:(NSString *)part { return [self.found[part][@"staged"] isKindOfClass:NSString.class]; }
+- (BOOL)available:(NSString *)part {
+    id available = DPUpdateEntry(self.found, part)[@"available"];
+    return [available isKindOfClass:NSNumber.class] && [available boolValue];
+}
+- (BOOL)staged:(NSString *)part { return [DPUpdateEntry(self.found, part)[@"staged"] isKindOfClass:NSString.class]; }
 - (BOOL)downloading:(NSString *)part { return _whenDownloaded[part] != nil; }
 - (BOOL)failed:(NSString *)part { return _failed[part] != nil; }
 - (NSString *)failure:(NSString *)part { return _failed[part].length ? _failed[part] : nil; }
@@ -182,10 +228,12 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
         cacheDir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"DiaPatches"];
     });
     NSString *file = [cacheDir stringByAppendingPathComponent:[part isEqual:DPDia] ? @"download/Dia.zip" : @"release/DiaTweaks.zip"];
-    id rawSize = self.found[part][@"size"];
+    id rawSize = DPUpdateEntry(self.found, part)[@"size"];
     double size = [rawSize isKindOfClass:NSNumber.class] ? [rawSize doubleValue] : 0;
-    double got = [[NSFileManager.defaultManager attributesOfItemAtPath:file error:nil][NSFileSize] doubleValue];
-    return size > 0 && got < size ? got / size : got > 0 ? -1 : 0;
+    struct stat info;
+    double got = stat(file.fileSystemRepresentation, &info) == 0 ? info.st_size : 0;
+    if (size > 0 && got < size) return got / size;
+    return got > 0 ? -1 : 0;
 }
 
 - (void)download:(NSString *)part then:(void (^)(void))done {
@@ -207,13 +255,16 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
     });
 }
 
+- (void)stopTickingIfIdle {
+    if (_whenDownloaded.count) return;
+    [_progress invalidate];
+    _progress = nil;
+}
+
 - (void)finishDownload:(NSString *)part {
     NSArray *waiting = _whenDownloaded[part];
     [_whenDownloaded removeObjectForKey:part];
-    if (!_whenDownloaded.count) {
-        [_progress invalidate];
-        _progress = nil;
-    }
+    [self stopTickingIfIdle];
     if (_pretend[part]) {
         _pretend[part] = @"staged";
         [self changed];
@@ -251,10 +302,7 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
     for (NSString *part in _pretend.allKeys)
         if ([_pretend[part] isKindOfClass:NSDate.class]) [_whenDownloaded removeObjectForKey:part];
     [_pretend removeAllObjects];
-    if (!_whenDownloaded.count) {
-        [_progress invalidate];
-        _progress = nil;
-    }
+    [self stopTickingIfIdle];
     [self changed];
 }
 @end
@@ -281,7 +329,7 @@ static void DPShowUpdateAlert(void) {
     DPUpdates *updates = DPUpdates.shared;
     [updates check:^{
         NSMutableArray<NSString *> *parts = [NSMutableArray new], *names = [NSMutableArray new];
-        for (NSString *part in @[DPDia, DPTweaks]) {
+        for (NSString *part in DPParts()) {
             BOOL staged = [updates staged:part];
             if (!staged && ![updates available:part]) continue;
             [parts addObject:part];
@@ -296,9 +344,10 @@ static void DPShowUpdateAlert(void) {
         alert.messageText = [[names componentsJoinedByString:@" and "] stringByAppendingString:@" available"];
         BOOL allStaged = YES;
         for (NSString *part in parts) allStaged &= [updates staged:part];
-        alert.informativeText = allStaged ? (parts.count > 1 ? @"Dia relaunches to install them." : @"Dia relaunches to install it.")
-            : parts.count > 1 ? @"Dia relaunches to install them once they’re downloaded."
-                              : @"Dia relaunches to install it once it’s downloaded.";
+        BOOL many = parts.count > 1;
+        NSString *what = many ? @"them" : @"it", *are = many ? @"they’re" : @"it’s";
+        alert.informativeText = allStaged ? [NSString stringWithFormat:@"Dia relaunches to install %@.", what]
+                                          : [NSString stringWithFormat:@"Dia relaunches to install %@ once %@ downloaded.", what, are];
         [alert addButtonWithTitle:@"Update and Relaunch"];
         [alert addButtonWithTitle:@"Later"];
         if ([alert runModal] != NSAlertFirstButtonReturn) return;
@@ -329,7 +378,7 @@ static void DPInstallOnQuit(void) {
 
 static void DPSaveDiaFeed(id<DPSparkleUpdater> updater) {
     NSString *feed = [updater respondsToSelector:@selector(feedURL)] ? updater.feedURL.absoluteString : nil;
-    if (feed) [DPUpdateDefaults() setObject:feed forKey:@"diaFeed"];
+    if (feed) [DPSettingsDefaults() setObject:feed forKey:@"diaFeed"];
 }
 
 static BOOL DPUpdater_startUpdater(id self, SEL _cmd, NSError **error) {
@@ -364,12 +413,15 @@ void DPInstallUpdates(void) {
     DPOnLaunch(^{
         DPOnMenuItem(nil, @"Check for Updates", ^{ DPShowUpdateAlert(); });
         if (DPAutoLevelOf(DPDia) == DPAutoOff && DPAutoLevelOf(DPTweaks) == DPAutoOff) return;
-        DPUpdates *updates = DPUpdates.shared;
-        [updates check:^{
-            for (NSString *part in @[DPDia, DPTweaks])
-                if (DPAutoLevelOf(part) >= DPAutoDownload && !DPIsLocalBuild(part) && [updates available:part] && ![updates failed:part])
-                    [updates download:part then:nil];
-        }];
+        // Dia builds its windows and tabs first, and a paused launch never reaches the network at all.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            DPUpdates *updates = DPUpdates.shared;
+            [updates checkAutomatically:^{
+                for (NSString *part in DPParts())
+                    if (DPAutoLevelOf(part) >= DPAutoDownload && !DPIsLocalBuild(part) && [updates available:part] && ![updates failed:part])
+                        [updates download:part then:nil];
+            }];
+        });
     });
     DPOnQuit(^{ DPInstallOnQuit(); });
 }

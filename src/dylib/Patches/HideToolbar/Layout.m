@@ -3,14 +3,17 @@
 #import "Patches/LittleDia/LittleDia.h"
 
 NSHashTable<NSView *> *DPPanes;
-static char DPFrameKey, DPFillsKey;
+static char DPFrameKey, DPFillsKey, DPLittleDiaHidKey;
 
 NSRect DPLaidOutFrame(NSView *view) {
-    return [DPDiaValue(view, &DPFrameKey, @(view.frame)) rectValue];
+    NSArray *saved = DPGet(view, &DPFrameKey);
+    return saved && NSEqualRects([saved[1] rectValue], view.frame) ? [saved[0] rectValue] : view.frame;
 }
 
 static void DPAssignFrame(NSView *view, NSRect laidOut, NSRect frame) {
-    DPOverride(view, &DPFrameKey, @(laidOut), @(frame));
+    NSArray *saved = DPGet(view, &DPFrameKey);
+    if (!saved || !NSEqualRects([saved[0] rectValue], laidOut) || !NSEqualRects([saved[1] rectValue], frame))
+        DPOverride(view, &DPFrameKey, @(laidOut), @(frame));
     if (!NSEqualRects(view.frame, frame)) view.frame = frame;
 }
 
@@ -64,30 +67,38 @@ static CGFloat DPHidden(DPToolbarHover *hover) {
 }
 
 void DPApplyToolbarOpacity(DPToolbarHover *hover) {
-    CGFloat alpha = DPLittleDiaIsOver(hover.pane.window) ? 0 : 1 - DPHidden(hover) * (1 - hover.progress);
+    BOOL over = DPLittleDiaIsOver(hover.pane.window);
+    CGFloat alpha = over ? 0 : 1 - DPHidden(hover) * (1 - hover.progress);
+    CGFloat bookmarks = alpha;
+    if (over) bookmarks = 0;
+    else if (DPKeepBookmarksBar.on) bookmarks = 1;
     if (hover.bar && hover.bar.alphaValue != alpha) hover.bar.alphaValue = alpha;
-    if (hover.bookmarks && hover.bookmarks.alphaValue != alpha) hover.bookmarks.alphaValue = alpha;
+    if (hover.bookmarks && hover.bookmarks.alphaValue != bookmarks) hover.bookmarks.alphaValue = bookmarks;
     DPRepaintTabs(hover.pane.window);
 }
 
 void DPApplyToolbar(NSView *pane) {
-    NSView *bar = DPSubview(pane, DPDiaToolbar);
-    if (!bar) return;
-
     BOOL active = DPHideToolbar.on || DPHideToolbar.progress > 0;
     DPToolbarHover *hover = [DPToolbarHover forPane:pane];
+    BOOL over = DPLittleDiaIsOver(pane.window);
+    if (!active && !hover.touched && !over && !DPGet(pane, &DPLittleDiaHidKey)) return;
+    NSView *bar = DPSubview(pane, DPDiaToolbar);
+    if (!bar) return;
     if (!active && !hover.touched) {
-        if (DPLittleDiaIsOver(pane.window)) {
-            if (bar.alphaValue != 0) bar.alphaValue = 0;
-            NSView *bookmarks = DPBookmarksUnder(pane, bar);
-            if (bookmarks && bookmarks.alphaValue != 0) bookmarks.alphaValue = 0;
-        }
+        // With the tweak off only Little Dia hides the bars, so remember that we hid them and give them back after it closes.
+        BOOL hid = DPGet(pane, &DPLittleDiaHidKey) != nil;
+        if (over == hid) return;
+        NSView *bookmarks = DPBookmarksUnder(pane, bar);
+        DPSet(pane, &DPLittleDiaHidKey, over ? @YES : nil);
+        if (bar.alphaValue != !over) bar.alphaValue = !over;
+        if (bookmarks && bookmarks.alphaValue != !over) bookmarks.alphaValue = !over;
         return;
     }
 
     NSView *bookmarks = DPBookmarksUnder(pane, bar);
+    BOOL keep = DPKeepBookmarksBar.on && bookmarks;
     NSView *bars[2] = {bar, bookmarks};
-    NSUInteger barCount = bookmarks ? 2 : 1;
+    NSUInteger barCount = bookmarks && !keep ? 2 : 1;
     hover = [DPToolbarHover attachToPane:pane];
     [hover updateForBar:bar bookmarks:bookmarks];
 
@@ -98,7 +109,9 @@ void DPApplyToolbar(NSView *pane) {
     NSUInteger firstSlot = NSNotFound, lastSlot = NSNotFound;
     for (NSUInteger i = 0; i < subviews.count; i++) {
         NSView *sub = subviews[i];
-        if (sub != bar && sub != bookmarks) { [stack addObject:sub]; continue; }
+        BOOL managed = NO;
+        for (NSUInteger j = 0; j < barCount; j++) if (sub == bars[j]) { managed = YES; break; }
+        if (!managed) { [stack addObject:sub]; continue; }
         if (firstSlot == NSNotFound) firstSlot = i;
         lastSlot = i;
     }
@@ -130,7 +143,8 @@ void DPApplyToolbar(NSView *pane) {
     if (stack.count > 1) {
         [stack sortUsingComparator:^NSComparisonResult(NSView *a, NSView *b) {
             CGFloat at = DPTop(pane, DPLaidOutFrame(a)), bt = DPTop(pane, DPLaidOutFrame(b));
-            return at < bt ? NSOrderedAscending : at > bt ? NSOrderedDescending : NSOrderedSame;
+            if (at == bt) return NSOrderedSame;
+            return at < bt ? NSOrderedAscending : NSOrderedDescending;
         }];
     }
     CGFloat paneHeight = NSHeight(pane.bounds);

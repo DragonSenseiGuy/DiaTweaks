@@ -13,15 +13,19 @@ static BOOL DPWeb_shouldChangeCurrentCursor(NSView *self, SEL _cmd) {
     if (!DPCallOriginal(DPWeb_shouldChangeCurrentCursor, self)) return NO;
     if (!DPPeek.on) return YES;
     if (DPPeekHiddenAncestor(self)) return NO;
-    if (!DPPeekCardIn(self.window)) return YES;
+    DPPeekCard *peek = DPPeekCardIn(self.window);
+    if (!peek) return YES;
+    NSPoint mouse = self.window.mouseLocationOutsideOfEventStream;
+    if (![self isDescendantOf:peek] && !NSPointInRect([peek convertPoint:mouse fromView:nil], peek.bounds)) return YES;
     NSView *root = self.window.contentView;
-    NSView *hit = [root hitTest:[root.superview convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil]];
+    NSView *hit = [root hitTest:[root.superview convertPoint:mouse fromView:nil]];
     return hit == self || [hit isDescendantOf:self];
 }
 
 static void DPWeb_addCursorRect(NSView *self, SEL _cmd, NSRect rect, NSCursor *cursor) {
-    if (DPPeek.on && DPPeekHiddenAncestor(self)) return;
-    DPPeekCard *peek = DPPeek.on ? DPPeekCardIn(self.window) : nil;
+    if (!DPPeek.on) return (void)DPCallOriginal(DPWeb_addCursorRect, self, rect, cursor);
+    if (DPPeekHiddenAncestor(self)) return;
+    DPPeekCard *peek = DPPeekCardIn(self.window);
     if (!peek || [self isDescendantOf:peek]) return (void)DPCallOriginal(DPWeb_addCursorRect, self, rect, cursor);
     // Cursor rectangles, like Chromium's immediate cursor updates, ignore overlapping siblings.
     NSRect covered = NSIntersectionRect(rect, [self convertRect:peek.bounds fromView:peek]);

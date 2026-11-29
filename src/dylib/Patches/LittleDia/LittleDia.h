@@ -5,9 +5,9 @@
 #define DPDiaPopupBar      "_TtC5Popup22PopupNavigationBarView"
 #define DPDiaPopupTitle    "_TtC13NavigationBar21AssistantBarTitleView"
 
-extern DPPatch DPLittleDia, DPLittleDiaTabLinks, DPLittleDiaFollowRules, DPLittleDiaRemember;
+extern DPPatch DPLittleDia, DPLittleDiaTabLinks, DPLittleDiaFollowRules, DPLittleDiaRemember, DPLittleDiaLauncher;
 
-BOOL DPLittleDiaTakesTabLink(id page, NSURL *url, BOOL leavesPinned);
+NSString *DPLittleDiaLinkKey(NSString *address);
 
 void DPInstallLittleDiaExtension(void);
 BOOL DPWriteLittleDiaExtension(BOOL on);
@@ -20,6 +20,7 @@ NSSize DPLittleDiaSize(void);
 NSRect DPLittleDiaSavedFrame(void);
 void DPSaveLittleDiaFrame(NSRect frame);
 NSArray<NSView *> *DPLittleDiaRows(void);
+void DPSyncLittleDiaEscape(void);
 
 void DPInstallLittleDiaRoute(void);
 void DPOpenLinkInLittleDia(NSURL *url);
@@ -35,6 +36,12 @@ void DPInstallLittleDiaNewWindow(void);
 void DPRefreshLittleDiaNewWindow(void);
 NSString *DPLittleDiaNewWindowProblem(void);
 
+void DPShowLittleDiaLauncher(void);
+void DPToggleLittleDiaLauncher(void);
+void DPHideLittleDiaLauncher(void);
+BOOL DPLittleDiaLauncherVisible(void);
+NSURL *DPLittleDiaSearchURL(NSString *text);
+
 #define DPLittleDiaWait 3
 void DPExpectLittleDiaWindow(NSRect frame, NSDictionary *noted, void (^missed)(void), void (^claimed)(NSWindow *window));
 BOOL DPIsLittleDiaWindow(NSWindow *window);
@@ -44,12 +51,15 @@ void DPRefreshLittleDiaWindows(void);
 void DPPromoteLittleDiaWindow(NSWindow *window);
 
 void DPInstallLittleDiaOver(void);
+void DPSyncLittleDiaOver(void);
 void DPPutLittleDiaOver(NSWindow *little, NSWindow *window);
 BOOL DPLittleDiaIsOver(NSWindow *window);
+void DPUncoverAllLittleDia(void);
 
 void DPInstallLittleDiaStack(void);
 NSDictionary *DPNoteStackForLink(void);
 void DPRestoreStack(NSWindow *little, NSDictionary *noted);
+void DPRestoreLittleDiaStack(void);
 NSArray<NSDictionary *> *DPWindowStack(void);
 void DPReturnToSource(pid_t pid, NSWindow *little, NSArray<NSDictionary *> *stack);
 void DPBringBackPutAway(NSWindow *little);

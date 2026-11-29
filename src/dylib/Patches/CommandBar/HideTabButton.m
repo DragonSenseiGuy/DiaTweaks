@@ -8,6 +8,16 @@ BOOL DPIsNewTabButton(NSView *view) {
 
 static BOOL DPStandingIn(NSWindow *window) { return DPHidesTab(DPGet(window, &DPTabKey)); }
 
+// Only in the hidden tab's own space, not the next one a swipe slides in.
+static BOOL DPStandingInHere(NSView *background) {
+    return DPStandingIn(background.window) && DPListsTab(background, DPGet(background.window, &DPTabKey));
+}
+
+static void DPRedraw(NSView *background) {
+    DPTabShapeView(background).needsLayout = YES;
+    background.needsLayout = background.needsDisplay = YES;
+}
+
 static void DPSelectButton(NSView *background, BOOL selected) {
     uintptr_t *style = DPSelectionStyle(background);
     uint8_t *shape = DPTabShape(background);
@@ -20,29 +30,28 @@ static void DPSelectButton(NSView *background, BOOL selected) {
         *style = look[0] == NSNull.null ? 0 : (uintptr_t)CFBridgingRetain(look[0]);
         uint8_t was = *shape;
         *shape = [look[1] unsignedCharValue];
-        // Retain look[0] in saved so its pointer address can't be reused before restore.
+        // Holding look[0] keeps its address from being reused before the restore compares it.
         DPSet(background, &DPSavedKey, @[ @(original), @(was), @(*style), @(*shape), look[0] ]);
     } else {
         DPSet(background, &DPSavedKey, nil);
-        // Release only if Dia hasn't overwritten the style with one it owns.
-        if (*style == [saved[2] unsignedLongValue]) {
-            if (*style >= DPFirstFill) CFRelease((CFTypeRef)(void *)*style);
+        uintptr_t ours = [saved[2] unsignedLongValue];
+        // The slot owns the +1 we gave it: Dia releases it when it writes over the style, so release it only when taking it back out.
+        if (*style == ours) {
             *style = [saved[0] unsignedLongValue];
+            if (ours >= DPFirstFill) CFRelease((CFTypeRef)(void *)ours);
         }
         if (*shape == [saved[3] unsignedCharValue]) *shape = [saved[1] unsignedCharValue];
     }
-    DPTabShapeView(background).needsLayout = YES;
-    background.needsLayout = background.needsDisplay = YES;
+    DPRedraw(background);
 }
 
 static void DPSelectButtons(NSWindow *window) {
-    BOOL standingIn = DPStandingIn(window);
     for (NSView *background in DPFindViews(DPDiaTabBackground))
-        if (background.window == window && DPIsNewTabButton(background.superview)) DPSelectButton(background, standingIn);
+        if (background.window == window && DPIsNewTabButton(background.superview)) DPSelectButton(background, DPStandingInHere(background));
 }
 
 static void DPHideFrontTab(NSView *background) {
-    BOOL standingIn = DPStandingIn(background.window), front = standingIn && DPDrawnSelected(background) && DPIsKind(background.superview, DPDiaTabView);
+    BOOL standingIn = DPStandingInHere(background), front = standingIn && DPDrawnSelected(background) && DPIsKind(background.superview, DPDiaTabView);
     if (DPSwitchingTo(background)) return;
     DPUnselectFrontTab(background, standingIn);
     if (front) DPSelectButtons(background.window);
@@ -56,16 +65,14 @@ static void DPRefresh(NSWindow *window) {
         if ([view isKindOfClass:cls]) [backgrounds addObject:view];
         return NO;
     });
-    BOOL standingIn = DPStandingIn(window);
     for (NSView *background in backgrounds)
-        if (DPIsNewTabButton(background.superview)) DPSelectButton(background, standingIn);
+        if (DPIsNewTabButton(background.superview)) DPSelectButton(background, DPStandingInHere(background));
     for (NSView *background in backgrounds) {
         if (!DPIsKind(background.superview, DPDiaTabView)) continue;
-        if (!standingIn) DPGiveBackSelection(background);
+        if (!DPStandingInHere(background)) DPGiveBackSelection(background);
         else if (DPDrawnSelected(background)) {
             DPHideFrontTab(background);
-            DPTabShapeView(background).needsLayout = YES;
-            background.needsLayout = background.needsDisplay = YES;
+            DPRedraw(background);
         }
     }
 }
@@ -107,13 +114,13 @@ static void DPTabBackground_layout(NSView *self, SEL _cmd) {
     }
     DPHideFrontTab(self);
     DPCallOriginal(DPTabBackground_layout, self);
-    if (DPIsNewTabButton(self.superview)) DPSelectButton(self, DPStandingIn(self.window));
+    if (DPIsNewTabButton(self.superview)) DPSelectButton(self, DPStandingInHere(self));
 }
 
 NSString *DPVerifyStandIn(NSWindow *window, NSString *tabID) {
-    BOOL standingIn = DPHidesTab(tabID);
     for (NSView *background in DPFindViews(DPDiaTabBackground)) {
         if (background.window != window || background.isHiddenOrHasHiddenAncestor) continue;
+        BOOL standingIn = DPHidesTab(tabID) && DPListsTab(background, tabID);
         if (DPIsNewTabButton(background.superview)) {
             if (standingIn && !DPDrawnSelected(background) && DPSelectedLook(background.superview)) return @"the New Tab button isn't selected while the new tab is hidden";
             if (!standingIn && DPGet(background, &DPSavedKey)) return @"the New Tab button stays selected once the bar closes";

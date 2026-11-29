@@ -4,16 +4,27 @@ static const NSInteger DPGroupMenuTag = 0xD1A7001, DPExpandMenuTag = 0xD1A7004, 
                        DPUngroupAllMenuTag = 0xD1A7003, DPGroupSelectedMenuTag = 0xD1A7006;
 static const NSInteger DPFollowerTags[] = {DPGroupSelectedMenuTag, DPExpandMenuTag, DPCollapseMenuTag, DPUngroupMenuTag, DPUngroupAllMenuTag};
 static const NSInteger DPFollowerCount = sizeof(DPFollowerTags) / sizeof(DPFollowerTags[0]);
+static NSHashTable<NSMenu *> *DPGroupMenus;
 static BOOL DPInserting;
+
+// A weak table retains and autoreleases the menus it touches, which would keep Dia's scratch menu holding its items
+// until the pool drains, so Dia's move of those items into the Tabs menu throws.
+static void DPTrackGroupMenu(NSMenu *menu) {
+    if (!menu) return;
+    if (!DPGroupMenus) DPGroupMenus = [NSHashTable weakObjectsHashTable];
+    @autoreleasepool { [DPGroupMenus addObject:menu]; }
+}
+
+static BOOL DPIsTrackedGroupMenu(NSMenu *menu) {
+    @autoreleasepool { return [DPGroupMenus containsObject:menu]; }
+}
 
 static BOOL DPIsFollowerTag(NSInteger tag) {
     return tag >= DPUngroupMenuTag && tag <= DPGroupSelectedMenuTag;
 }
 
-static BOOL DPHasGroupOrFollower(NSMenu *menu) {
-    for (NSMenuItem *each in menu.itemArray)
-        if (each.tag >= DPGroupMenuTag && each.tag <= DPGroupSelectedMenuTag) return YES;
-    return NO;
+static BOOL DPIsCommandTag(NSInteger tag) {
+    return tag >= DPGroupMenuTag && tag <= DPGroupSelectedMenuTag;
 }
 
 static BOOL DPIsNewGroupTitle(NSString *title) {
@@ -52,7 +63,7 @@ static NSInteger DPFollowersInPlace(NSMenu *menu, NSInteger index) {
 static void DPSyncMenuVisibility(NSMenu *menu) {
     BOOL hidden = !DPGroupTabs.on;
     for (NSMenuItem *item in menu.itemArray)
-        if (item.tag >= DPGroupMenuTag && item.tag <= DPGroupSelectedMenuTag) item.hidden = hidden;
+        if (DPIsCommandTag(item.tag)) item.hidden = hidden;
 }
 
 // Dia removes the tagged copies it added, so keep the last item with a tag: dropping Dia's copy crashes Dia.
@@ -68,6 +79,7 @@ static void DPPlaceFollowerItems(NSMenu *menu) {
         count++;
     }
     if (group == NSNotFound) return;
+    DPTrackGroupMenu(menu);
     if (count == DPFollowerCount && DPFollowersInPlace(menu, group) == DPFollowerCount) return DPSyncMenuVisibility(menu);
     DPInserting = YES;
     for (NSInteger i = menu.numberOfItems - 1; i >= 0; i--) {
@@ -110,8 +122,14 @@ static void DPPlaceGroupItem(NSMenu *menu) {
         DPInserting = NO;
     }
     NSInteger end = menu.numberOfItems;
-    for (NSInteger i = anchor + 1; i < menu.numberOfItems; i++)
-        if ([menu itemAtIndex:i].isSeparatorItem) { end = i; break; }
+    for (NSInteger i = anchor + 1; i < menu.numberOfItems; i++) {
+        NSMenuItem *each = [menu itemAtIndex:i];
+        if (each.isSeparatorItem || [each.title isEqualToString:@"Unload Tab"] || [each.title isEqualToString:@"Close"]
+            || [each.title isEqualToString:@"Close Tab"] || [each.title isEqualToString:@"Delete"]) {
+            end = i;
+            break;
+        }
+    }
     if (existing != NSNotFound && existing == end - 1 - DPFollowersInPlace(menu, existing)) return DPPlaceFollowerItems(menu);
     DPInserting = YES;
     NSMenuItem *item = existing != NSNotFound ? [menu itemAtIndex:existing] : DPGroupMenuItem();
@@ -151,8 +169,13 @@ static void DPInstallMenuBarItem(void) {
 }
 
 static void DPMenuAdded(NSMenu *menu, NSMenuItem *item) {
-    if (!DPGroupTabs.on && !DPHasGroupOrFollower(menu)) return;
-    if (DPIsNewGroupTitle(item.title) || DPHasGroupOrFollower(menu)) DPPlaceGroupItem(menu);
+    @autoreleasepool {
+        @try {
+            if (DPIsCommandTag(item.tag) || (DPGroupTabs.on && DPIsNewGroupTitle(item.title)) || DPIsTrackedGroupMenu(menu)) DPPlaceGroupItem(menu);
+        } @finally {
+            DPInserting = NO;
+        }
+    }
 }
 
 static void DPMenu_addItem(NSMenu *self, SEL _cmd, NSMenuItem *item) {
@@ -168,14 +191,19 @@ static void DPMenu_insertItem(NSMenu *self, SEL _cmd, NSMenuItem *item, NSIntege
 void DPInstallGroupMenus(void) {
     DPHookClass(NSMenu.class, @selector(addItem:), (IMP)DPMenu_addItem);
     DPHookClass(NSMenu.class, @selector(insertItem:atIndex:), (IMP)DPMenu_insertItem);
-    DPOnLaunch(^{ DPInstallMenuBarItem(); });
+    DPOnLaunch(^{
+        @try {
+            DPInstallMenuBarItem();
+        } @finally {
+            DPInserting = NO;
+        }
+    });
 }
 
 static void DPApplyGroupTabs(DPPatch *patch) {
     if (!patch->on) DPForgetGroupingUndo();
-    for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
-        [top.submenu itemWithTag:DPGroupMenuTag].hidden = !patch->on;
-        for (NSInteger i = 0; i < DPFollowerCount; i++) [top.submenu itemWithTag:DPFollowerTags[i]].hidden = !patch->on;
+    @autoreleasepool {
+        for (NSMenu *menu in DPGroupMenus.allObjects) DPSyncMenuVisibility(menu);
     }
 }
 

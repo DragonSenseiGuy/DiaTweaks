@@ -4,8 +4,12 @@
 #import "Patches/PinnedTabCloseButton/PinnedTabs.h"
 #import "Patches/CommandBar/Tabs.h"
 #import <objc/message.h>
+#import "Patches/PinnedTabCloseButton/PinnedTabMinusButton.m"
+#import "watchdog.h"
+#import "peek-classes.h"
 
-// Minimal StdPatch & Swift runtime stubs for standalone ASan/UBSan testing.
+DPPatch DPPinnedTabCloseButton;
+
 void *swift_unknownObjectWeakLoadStrong(void *ref) {
     return ref && *(__unsafe_unretained id *)ref ? (__bridge_retained void *)*(__unsafe_unretained id *)ref : NULL;
 }
@@ -31,8 +35,13 @@ static void Trigger(NSMenuItem *item) {
     if (item.target && item.action) ((void (*)(id, SEL, id))objc_msgSend)(item.target, item.action, item);
 }
 
+// The main queue is FIFO, so once the sentinel runs, every block queued before it has run too.
 static void DrainMainQueue(void) {
-    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+    __block BOOL drained = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:30];
+    while (!drained && limit.timeIntervalSinceNow > 0)
+        [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
 }
 
 static int failures;
@@ -42,7 +51,6 @@ static void Check(BOOL ok, NSString *msg) {
     printf("FAIL: %s\n", msg.UTF8String);
 }
 
-// --- Test window (visible to DPFindViews without showing on screen) ---
 @interface DPTestWindow : NSWindow
 @property (nonatomic) BOOL mockVisible;
 @end
@@ -50,7 +58,6 @@ static void Check(BOOL ok, NSString *msg) {
 - (BOOL)isVisible { return self.mockVisible; }
 @end
 
-// --- Mock Dia WebContent / ContentPane / AppleScript classes ---
 @interface _TtC11ContentPane15ContentPaneView : NSView
 @property (nonatomic, copy) NSString *contentPaneID;
 @end
@@ -113,7 +120,6 @@ static void Check(BOOL ok, NSString *msg) {
 @implementation DPTestAppDelegate
 @end
 
-// --- Mock Dia TabUI classes (matching ivar names used by PinnedTabs.m and UnloadTab.m) ---
 @interface DPTestSubject : NSObject
 @property (nonatomic, strong) id currentValue;
 @end
@@ -135,13 +141,49 @@ static void Check(BOOL ok, NSString *msg) {
 }
 @end
 
-@interface _TtC5TabUI33TabWebContentAttributesController : NSObject {
+@interface _TtC5TabUI33TabWebContentAttributesController : NSObject
+@end
+@implementation _TtC5TabUI33TabWebContentAttributesController
+@end
+
+// Dia 1.58 and 1.59 keep the flag as isInFavoritesOrPinnedContainer and the page as activeURL.
+@interface DPAttributes159 : _TtC5TabUI33TabWebContentAttributesController {
 @public
     BOOL isInFavoritesOrPinnedContainer;
     void *activeURL;
 }
 @end
-@implementation _TtC5TabUI33TabWebContentAttributesController
+@implementation DPAttributes159
+@end
+
+// Dia 1.60 renamed the flag to isPinned and replaced activeURL with active, an optional struct whose bytes aren't zero when it is nil.
+@interface DPAttributes160 : _TtC5TabUI33TabWebContentAttributesController {
+@public
+    BOOL isPinned;
+    uint64_t active[6];
+}
+@property (nonatomic, strong) id activeValue;
+@end
+@implementation DPAttributes160
+- (instancetype)init {
+    if ((self = [super init])) memset(active, 0xA5, sizeof active);
+    return self;
+}
+- (id)safeSwiftValueForKey:(NSString *)key { return [key isEqualToString:@"active"] ? self.activeValue : nil; }
+@end
+
+// A flag but no way to tell if a page is open, as after another rename.
+@interface DPAttributes160Renamed : _TtC5TabUI33TabWebContentAttributesController {
+@public
+    BOOL isPinned;
+}
+@end
+@implementation DPAttributes160Renamed
+@end
+
+@interface DPAttributesUnknown : _TtC5TabUI33TabWebContentAttributesController
+@end
+@implementation DPAttributesUnknown
 @end
 
 @interface _TtC5TabUI20TabContentController : NSObject {
@@ -188,6 +230,7 @@ static void Check(BOOL ok, NSString *msg) {
 @interface _TtC5TabUI14TabContentView : NSView {
 @public
     id viewModel;
+    NSButton *$__lazy_storage_$_closeButton;
 }
 @property (nonatomic, strong) _TtC5TabUI20TabContentController *retainedController;
 @property (nonatomic) NSInteger closeClicks;
@@ -262,7 +305,57 @@ static void Check(BOOL ok, NSString *msg) {
 }
 @end
 
-// --- Fixture helpers ---
+@interface DPPeekCard : NSView
+@end
+@implementation DPPeekCard
+@end
+
+@interface DPTestPeekHostView : NSView
+@end
+@implementation DPTestPeekHostView
+@end
+
+@interface _TtC18ExtensionSidePanel23WebContentContainerView : NSView
+@end
+@implementation _TtC18ExtensionSidePanel23WebContentContainerView
+@end
+
+@interface _TtC14AssistantPanel18AssistantPanelView : NSView
+@end
+@implementation _TtC14AssistantPanel18AssistantPanelView
+@end
+
+@interface DPEphemeralScriptWindow : NSObject
+@property (nonatomic, copy) NSString *windowId;
+@property (nonatomic, copy) NSArray<NSString *> *tabIDs;
+@property (nonatomic, copy) NSString *activeTabID;
+@property (nonatomic, copy) void (^onFocusTabID)(NSString *tabID);
+@end
+@implementation DPEphemeralScriptWindow
+- (NSArray *)appleScriptTabs {
+    NSMutableArray *list = [NSMutableArray array];
+    for (NSString *tid in self.tabIDs) {
+        DPTestScriptTab *t = [DPTestScriptTab new];
+        t.tabId = tid;
+        t.URL = [NSString stringWithFormat:@"https://%@.test/", tid];
+        __weak DPEphemeralScriptWindow *weakSelf = self;
+        t.onFocus = ^(DPTestScriptTab *focused) {
+            DPEphemeralScriptWindow *s = weakSelf;
+            if (s && s.onFocusTabID) s.onFocusTabID(focused.tabId);
+        };
+        [list addObject:t];
+    }
+    return list;
+}
+- (id)activeTab {
+    if (!self.activeTabID) return nil;
+    DPTestScriptTab *t = [DPTestScriptTab new];
+    t.tabId = self.activeTabID;
+    t.URL = [NSString stringWithFormat:@"https://%@.test/", self.activeTabID];
+    return t;
+}
+@end
+
 static DPTestWindow *MakeWindow(NSString *windowId) {
     DPTestWindow *win = [[DPTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 800, 600)
                                                         styleMask:NSWindowStyleMaskTitled
@@ -274,14 +367,9 @@ static DPTestWindow *MakeWindow(NSString *windowId) {
     return win;
 }
 
-static _TtC5TabUI7TabView *MakeTabView(DPTestWindow *win, NSString *tabID, NSString *contentID, NSString *urlStr,
-                                       BOOL isPinned, BOOL isOpenPinned, NSString *selectionStyle,
-                                       _TtC5TabUI14TabContentView **outPane) {
-    _TtC5TabUI33TabWebContentAttributesController *attrs = [_TtC5TabUI33TabWebContentAttributesController new];
-    attrs->isInFavoritesOrPinnedContainer = isPinned;
-    NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
-    attrs->activeURL = isOpenPinned ? (__bridge void *)url : NULL;
-
+static _TtC5TabUI7TabView *MakeTabViewWith(DPTestWindow *win, _TtC5TabUI33TabWebContentAttributesController *attrs, NSString *tabID,
+                                           NSString *contentID, NSURL *url, NSString *selectionStyle,
+                                           _TtC5TabUI14TabContentView **outPane) {
     _TtC5TabUI20TabContentController *ctrl = [_TtC5TabUI20TabContentController new];
     ctrl->attributesController = attrs;
     ctrl.tabID = tabID;
@@ -316,6 +404,25 @@ static _TtC5TabUI7TabView *MakeTabView(DPTestWindow *win, NSString *tabID, NSStr
     [win.contentView addSubview:tab];
     if (outPane) *outPane = pane;
     return tab;
+}
+
+static _TtC5TabUI7TabView *MakeTabView(DPTestWindow *win, NSString *tabID, NSString *contentID, NSString *urlStr,
+                                       BOOL isPinned, BOOL isOpenPinned, NSString *selectionStyle,
+                                       _TtC5TabUI14TabContentView **outPane) {
+    NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
+    DPAttributes159 *attrs = [DPAttributes159 new];
+    attrs->isInFavoritesOrPinnedContainer = isPinned;
+    attrs->activeURL = isOpenPinned ? (__bridge void *)url : NULL;
+    return MakeTabViewWith(win, attrs, tabID, contentID, url, selectionStyle, outPane);
+}
+
+static _TtC5TabUI7TabView *MakeTabView160(DPTestWindow *win, NSString *tabID, NSString *contentID, NSString *urlStr,
+                                          BOOL isPinned, BOOL isOpen, NSString *selectionStyle,
+                                          _TtC5TabUI14TabContentView **outPane) {
+    DPAttributes160 *attrs = [DPAttributes160 new];
+    attrs->isPinned = isPinned;
+    attrs.activeValue = isOpen ? [NSObject new] : nil;
+    return MakeTabViewWith(win, attrs, tabID, contentID, urlStr ? [NSURL URLWithString:urlStr] : nil, selectionStyle, outPane);
 }
 
 static _TtC5TabUI15TabDockItemView *MakeDockItem(DPTestWindow *win, NSString *itemID, id contentControllers,
@@ -365,7 +472,6 @@ static DPTestScriptTab *MakeScriptTab(NSString *tabID, NSString *url) {
     return st;
 }
 
-// --- Test suites ---
 static void TestRegularAndSidebarPinnedTabs(_TtC3ADK18WebContentChromium *chromium) {
     DPTestWindow *win = MakeWindow(@"WIN-1");
     NSString *regTabID = @"11111111-1111-1111-1111-111111111111";
@@ -383,7 +489,6 @@ static void TestRegularAndSidebarPinnedTabs(_TtC3ADK18WebContentChromium *chromi
     _TtC5TabUI7TabView *regTab = MakeTabView(win, regTabID, regPaneID, @"https://reg.test/", NO, NO, @"primary", nil);
     _TtC5TabUI7TabView *pinHomeTab = MakeTabView(win, pinHomeTabID, pinHomePaneID, @"https://pinhome.test/", YES, YES, @"none", &pinHomePane);
     _TtC5TabUI7TabView *pinNavTab = MakeTabView(win, pinNavTabID, pinNavPaneID, @"https://pinnav.test/subpage", YES, YES, @"none", &pinNavPane);
-    // Closed pinned tab sharing regTab's exact URL must NOT offer Unload Tab.
     _TtC5TabUI7TabView *pinClosedTab = MakeTabView(win, pinClosedTabID, pinClosedPaneID, @"https://reg.test/", YES, NO, @"none", nil);
     _TtC5TabUI7TabView *pinFallbackTab = MakeTabView(win, pinFallbackTabID, pinFallbackPaneID, @"https://fallback.test/", YES, YES, @"none", &pinFallbackPane);
 
@@ -407,11 +512,9 @@ static void TestRegularAndSidebarPinnedTabs(_TtC3ADK18WebContentChromium *chromi
     ArcWebContents *pinHomePage = MakePage(win, pinHomePaneID, @"https://pinhome.test/", 0, nil);
     ArcWebContents *pinNavPage = MakePage(win, pinNavPaneID, @"https://pinnav.test/subpage", 0, nil);
 
-    // 1. Closed pinned tab sharing URL with loaded regular tab -> NO Unload Tab.
     NSMenu *closedMenu = DPTabContextMenu(pinClosedTab);
     Check([closedMenu itemWithTitle:@"Unload Tab"] == nil, @"sidebar closed pinned tab never offers Unload Tab even when sharing URL");
 
-    // 2. Loaded sidebar pinned tab at home URL -> offers Unload Tab before Close, discards in place without unpinning/UndoCloseTab.
     NSMenu *homeMenu = DPTabContextMenu(pinHomeTab);
     NSMenuItem *homeItem = [homeMenu itemWithTitle:@"Unload Tab"];
     Check(homeItem != nil && homeItem.enabled, @"sidebar pinned tab at home URL offers enabled Unload Tab");
@@ -421,18 +524,14 @@ static void TestRegularAndSidebarPinnedTabs(_TtC3ADK18WebContentChromium *chromi
     Check(pinHomePage.discardCount == 1, @"sidebar pinned tab at home URL unloads via discard");
     Check(pinHomePane.closeClicks == 0, @"sidebar pinned tab discard does not call closeButtonClicked");
     Check(!DPTakeOwnClose(), @"discarding pinned tab does not arm own-close");
-    // Already discarded pinned tab must NOT offer Unload Tab (must not fall through to DPCloseKeepingTab!).
     Check([DPTabContextMenu(pinHomeTab) itemWithTitle:@"Unload Tab"] == nil, @"discarded sidebar pinned tab hides Unload Tab without falling through to close");
-    // Reopening restores Unload Tab.
     [pinHomePage setVisibility:2];
     [pinHomePage setVisibility:0];
     Check([DPTabContextMenu(pinHomeTab) itemWithTitle:@"Unload Tab"] != nil, @"reopened sidebar pinned tab restores Unload Tab");
 
-    // 3. Loaded sidebar pinned tab navigated away -> matched by contentPaneID, discards in place preserving navigated URL.
     NSMenu *navMenu = DPTabContextMenu(pinNavTab);
     NSMenuItem *navItem = [navMenu itemWithTitle:@"Unload Tab"];
     Check(navItem != nil && navItem.enabled, @"navigated sidebar pinned tab offers Unload Tab via contentPaneID");
-    // Declined discard (e.g. audio) keeps Unload Tab visible.
     pinNavPage.onDiscard = ^(ArcWebContents *p) { [chromium webContents:p finalizeDiscardRequest:NO]; };
     Trigger(navItem);
     Check(pinNavPage.discardCount == 1, @"navigated sidebar pinned tab calls discard");
@@ -441,14 +540,12 @@ static void TestRegularAndSidebarPinnedTabs(_TtC3ADK18WebContentChromium *chromi
     Trigger([DPTabContextMenu(pinNavTab) itemWithTitle:@"Unload Tab"]);
     Check([DPTabContextMenu(pinNavTab) itemWithTitle:@"Unload Tab"] == nil, @"finalized discard hides Unload Tab on navigated pinned tab");
 
-    // 4. Open pinned tab with no tracked ArcWebContents -> falls back to DPCloseKeepingTab with own-close mark.
     NSMenuItem *fbItem = [DPTabContextMenu(pinFallbackTab) itemWithTitle:@"Unload Tab"];
     Check(fbItem != nil && fbItem.enabled, @"untracked open pinned tab falls back to keep-pinned close");
     Trigger(fbItem);
     Check(pinFallbackPane.closeClicks == 1 && pinFallbackPane.styleAtClose == 1, @"fallback uses DPCloseKeepingTabStyle (1)");
     Check(DPTakeOwnClose(), @"fallback marks own-close so UndoCloseTab ignores it");
 
-    // 5. Front regular tab -> switches to before, then discards on hide.
     __block BOOL focusedBefore = NO;
     stPinHome.onFocus = ^(DPTestScriptTab *t) {
         focusedBefore = YES;
@@ -463,11 +560,9 @@ static void TestRegularAndSidebarPinnedTabs(_TtC3ADK18WebContentChromium *chromi
     Check(focusedBefore, @"front tab focuses another tab before discarding");
     Check(regPage.discardCount == 1, @"front tab discards after visibility leaves visible");
 
-    // 6. Split tab skipped.
     regTab.contentViews = @{ @"a" : [[NSView alloc] init], @"b" : [[NSView alloc] init] };
     Check([DPTabContextMenu(regTab) itemWithTitle:@"Unload Tab"] == nil, @"split TabView never offers Unload Tab");
 
-    // 7. TabView without contentViews falls back to viewModel.stateSubject.currentValue.contentIDs.
     NSString *rowTabID = @"66666666-6666-6666-6666-666666666661";
     NSString *rowPaneID = @"66666666-6666-6666-6666-666666666662";
     DPTestTabState *rowState = [DPTestTabState new];
@@ -486,7 +581,6 @@ static void TestRegularAndSidebarPinnedTabs(_TtC3ADK18WebContentChromium *chromi
     Trigger(rowItem);
     Check(rowPage.discardCount == 1, @"TabView contentIDs fallback discards page");
 
-    // Cleanup tracked pages.
     [chromium webContents:rowPage didCloseWithSessionID:@4];
     [chromium webContents:regPage didCloseWithSessionID:@1];
     [chromium webContents:pinHomePage didCloseWithSessionID:@2];
@@ -495,6 +589,11 @@ static void TestRegularAndSidebarPinnedTabs(_TtC3ADK18WebContentChromium *chromi
     win.mockVisible = NO;
     [win close];
 }
+
+@interface _TtC5Popup19PlatformPopupWindow : NSWindow
+@end
+@implementation _TtC5Popup19PlatformPopupWindow
+@end
 
 static void TestDockAndTopTabPinnedTabs(_TtC3ADK18WebContentChromium *chromium) {
     DPTestWindow *win = MakeWindow(@"WIN-DOCK");
@@ -510,18 +609,14 @@ static void TestDockAndTopTabPinnedTabs(_TtC3ADK18WebContentChromium *chromium) 
 
     _TtC5TabUI15TabDockItemView *coldDock = MakeDockItem(win, [NSString stringWithFormat:@"tab(%@)", dockColdTabID],
                                                          @{ dockColdPaneID : @"ContentController" }, nil, @"favicon");
-    // Background loaded at home URL (tested with URL fallback before ever attaching to ContentPaneView!).
     _TtC5TabUI15TabDockItemView *homeDock = MakeDockItem(win, [NSString stringWithFormat:@"tab(%@)", dockHomeTabID],
                                                          @{ dockHomePaneID : @"ContentController" }, nil, @"favicon");
-    // Navigated away from home URL, tested with unbridged Swift-like contentControllers description!
     DPTestUnbridgedDict *unbridged = [DPTestUnbridgedDict new];
     unbridged.rawDescription = [NSString stringWithFormat:@"[ContentPaneID(%@): TabUI.ContentController]", dockNavPaneID];
     _TtC5TabUI15TabDockItemView *navDock = MakeDockItem(win, [NSString stringWithFormat:@"tab(%@)", dockNavTabID],
                                                         unbridged, nil, @"favicon");
-    // Front top-tab pinned tab with nil selectionStyle (tests DPActiveTabID fallback!).
     _TtC5TabUI15TabDockItemView *frontDock = MakeDockItem(win, [NSString stringWithFormat:@"tab(%@)", dockFrontTabID],
                                                           @{ dockFrontPaneID : @"ContentController" }, nil, @"favicon");
-    // Group dock item & split dock item must be skipped.
     _TtC5TabUI15TabDockItemView *groupDock = MakeDockItem(win, [NSString stringWithFormat:@"group(%@)", dockGroupID],
                                                           @{}, nil, @"folder");
     DPTestUnbridgedDict *splitControllers = [DPTestUnbridgedDict new];
@@ -543,22 +638,17 @@ static void TestDockAndTopTabPinnedTabs(_TtC3ADK18WebContentChromium *chromium) 
     appDel.appleScriptWindows = @[sw];
     NSApp.delegate = appDel;
 
-    // Background page never attached to a ContentPaneView (tests URL fallback on TabDockItemView).
     ArcWebContents *homePage = MakePage(nil, nil, @"https://dockhome.test/", 0, nil);
     // Navigated page attached to navPaneID; appleScriptTab still says https://docknav.test/ while page is at https://cold.test/!
     // This ALSO tests shared-URL safety: coldDock's saved URL is https://cold.test/, so coldDock must NOT steal navPage!
     ArcWebContents *navPage = MakePage(win, dockNavPaneID, @"https://cold.test/", 0, nil);
-    // Front pinned page visible in window.
     ArcWebContents *frontPage = MakePage(win, dockFrontPaneID, @"https://dockfront.test/", 2, nil);
 
-    // 1. Cold dock tile does NOT steal navPage even though navPage navigated to coldDock's saved URL!
     Check([DPTabContextMenu(coldDock) itemWithTitle:@"Unload Tab"] == nil, @"cold dock tile never steals another pane's navigated page");
 
-    // 2. Group and split dock tiles skipped.
     Check([DPTabContextMenu(groupDock) itemWithTitle:@"Unload Tab"] == nil, @"group dock tile skipped");
     Check([DPTabContextMenu(splitDock) itemWithTitle:@"Unload Tab"] == nil, @"split dock tile skipped");
 
-    // 3. Background dock tile found via URL fallback, inserted before Delete, discards cleanly.
     NSMenu *homeMenu = DPTabContextMenu(homeDock);
     NSMenuItem *homeItem = [homeMenu itemWithTitle:@"Unload Tab"];
     Check(homeItem != nil && homeItem.enabled, @"background dock tile offers enabled Unload Tab via URL fallback");
@@ -571,7 +661,6 @@ static void TestDockAndTopTabPinnedTabs(_TtC3ADK18WebContentChromium *chromium) 
     [homePage setVisibility:0];
     Check([DPTabContextMenu(homeDock) itemWithTitle:@"Unload Tab"] != nil, @"reopened dock tile restores Unload Tab");
 
-    // 4. Navigated dock tile with unbridged contentControllers found via contentPaneID -> discards cleanly.
     NSMenuItem *navItem = [DPTabContextMenu(navDock) itemWithTitle:@"Unload Tab"];
     Check(navItem != nil && navItem.enabled, @"navigated dock tile with unbridged contentControllers offers Unload Tab");
     navPage.onDiscard = ^(ArcWebContents *p) { [chromium webContents:p finalizeDiscardRequest:YES]; };
@@ -579,7 +668,6 @@ static void TestDockAndTopTabPinnedTabs(_TtC3ADK18WebContentChromium *chromium) 
     Check(navPage.discardCount == 1, @"navigated dock tile discards its own page");
     Check([DPTabContextMenu(navDock) itemWithTitle:@"Unload Tab"] == nil, @"discarded navigated dock tile hides Unload Tab");
 
-    // 5. Front top-tab pinned tile: switches to before and discards on hide!
     __block BOOL switchedAway = NO;
     stNav.onFocus = ^(DPTestScriptTab *t) {
         switchedAway = YES;
@@ -595,20 +683,164 @@ static void TestDockAndTopTabPinnedTabs(_TtC3ADK18WebContentChromium *chromium) 
     DrainMainQueue();
     Check(switchedAway && frontPage.discardCount == 1, @"front dock tile switches to before and discards on hide");
 
-    // 6. Single-tab window disables Unload Tab on front dock tile.
     [frontPage setVisibility:2];
     sw.appleScriptTabs = @[stFront];
     sw.activeTab = stFront;
     NSMenuItem *onlyItem = [DPTabContextMenu(frontDock) itemWithTitle:@"Unload Tab"];
     Check(onlyItem != nil && !onlyItem.enabled, @"front dock tile disables Unload Tab when it is the only tab");
 
-    // 7. DPVerifyUnloadTab passes on dock tiles (cold, discarded, loaded, single-tab front).
     NSString *err = DPUnloadTab.verify(&DPUnloadTab);
     Check(err == nil, [NSString stringWithFormat:@"DPVerifyUnloadTab passes with dock tiles (got: %@)", err]);
+
+    ArcWebContents *peekPage = [ArcWebContents new];
+    peekPage.url = [NSURL URLWithString:@"https://cold.test/"];
+    DPPeekCard *peekCard = [[DPPeekCard alloc] initWithFrame:NSMakeRect(0, 0, 400, 400)];
+    NSView *peekNV = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 400, 400)];
+    [peekCard addSubview:peekNV];
+    [win.contentView addSubview:peekCard];
+    peekPage.nativeView = peekNV;
+    [peekPage setVisibility:2];
+    Check([DPTabContextMenu(coldDock) itemWithTitle:@"Unload Tab"] == nil, @"cold tab never steals a Peek card's page sharing its URL");
+
+    _TtC5Popup19PlatformPopupWindow *popupWin = [[_TtC5Popup19PlatformPopupWindow alloc] initWithContentRect:NSMakeRect(0, 0, 400, 300)
+                                                                                                   styleMask:NSWindowStyleMaskBorderless
+                                                                                                     backing:NSBackingStoreBuffered defer:YES];
+    popupWin.releasedWhenClosed = NO;
+    ArcWebContents *littlePage = [ArcWebContents new];
+    littlePage.url = [NSURL URLWithString:@"https://cold.test/"];
+    NSView *littleNV = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+    [popupWin.contentView addSubview:littleNV];
+    littlePage.nativeView = littleNV;
+    [littlePage setVisibility:2];
+    Check([DPTabContextMenu(coldDock) itemWithTitle:@"Unload Tab"] == nil, @"cold tab never steals a Little Dia popup page sharing its URL");
+
+    [chromium webContents:peekPage didCloseWithSessionID:@13];
+    [chromium webContents:littlePage didCloseWithSessionID:@14];
+    [peekCard removeFromSuperview];
+    [popupWin close];
 
     [chromium webContents:homePage didCloseWithSessionID:@10];
     [chromium webContents:navPage didCloseWithSessionID:@11];
     [chromium webContents:frontPage didCloseWithSessionID:@12];
+    NSApp.delegate = nil;
+    win.mockVisible = NO;
+    [win close];
+}
+
+static void TestDia160Attributes(_TtC3ADK18WebContentChromium *chromium) {
+    DPTestWindow *win = MakeWindow(@"WIN-160");
+    NSString *regTabID = @"71111111-1111-1111-1111-111111111111";
+    NSString *regPaneID = @"71111111-1111-1111-1111-111111111112";
+    NSString *homeTabID = @"72222222-2222-2222-2222-222222222221";
+    NSString *homePaneID = @"72222222-2222-2222-2222-222222222222";
+    NSString *openTabID = @"73333333-3333-3333-3333-333333333331";
+    NSString *openPaneID = @"73333333-3333-3333-3333-333333333332";
+    NSString *closedTabID = @"74444444-4444-4444-4444-444444444441";
+    NSString *closedPaneID = @"74444444-4444-4444-4444-444444444442";
+
+    _TtC5TabUI14TabContentView *regPane = nil, *homePane = nil, *openPane = nil, *closedPane = nil;
+    _TtC5TabUI7TabView *regTab = MakeTabView160(win, regTabID, regPaneID, @"https://reg160.test/", NO, YES, @"primary", &regPane);
+    _TtC5TabUI7TabView *homeTab = MakeTabView160(win, homeTabID, homePaneID, @"https://home160.test/", YES, YES, @"none", &homePane);
+    _TtC5TabUI7TabView *openTab = MakeTabView160(win, openTabID, openPaneID, @"https://open160.test/", YES, YES, @"none", &openPane);
+    _TtC5TabUI7TabView *closedTab = MakeTabView160(win, closedTabID, closedPaneID, @"https://closed160.test/", YES, NO, @"none", &closedPane);
+    DPAttributes160 *closedAttrs = (DPAttributes160 *)closedPane.retainedController->attributesController;
+    Check(closedAttrs->active[0] != 0 && DPSwiftValue(closedAttrs, @"active") == nil, @"1.60 closed pane has bytes in active but no value");
+
+    Check(DPIsOpenPinned(openPane) && DPIsOpenPinned(homePane), @"1.60 pinned panes with an active page are open");
+    Check(!DPIsOpenPinned(closedPane), @"1.60 pinned pane without an active page is closed, whatever its bytes");
+    Check(!DPIsOpenPinned(regPane), @"1.60 unpinned pane is never an open pinned one");
+    DPAttributes160 *flipped = (DPAttributes160 *)openPane.retainedController->attributesController;
+    flipped->isPinned = NO;
+    Check(!DPIsOpenPinned(openPane), @"1.60 isPinned off makes a pane unpinned");
+    flipped->isPinned = YES;
+
+    DPTestScriptWindow *sw = [DPTestScriptWindow new];
+    sw.windowId = @"WIN-160";
+    DPTestScriptTab *stReg = MakeScriptTab(regTabID, @"https://reg160.test/");
+    sw.appleScriptTabs = @[stReg, MakeScriptTab(homeTabID, @"https://home160.test/"), MakeScriptTab(openTabID, @"https://open160.test/"),
+                           MakeScriptTab(closedTabID, @"https://closed160.test/")];
+    sw.activeTab = stReg;
+    DPTestAppDelegate *appDel = [DPTestAppDelegate new];
+    appDel.appleScriptWindows = @[sw];
+    NSApp.delegate = appDel;
+
+    ArcWebContents *regPage = MakePage(win, regPaneID, @"https://reg160.test/", 2, nil);
+    ArcWebContents *homePage = MakePage(win, homePaneID, @"https://home160.test/", 0, nil);
+    ArcWebContents *closedPage = MakePage(nil, nil, @"https://closed160.test/", 0, nil);
+
+    Check([DPTabContextMenu(closedTab) itemWithTitle:@"Unload Tab"] == nil, @"1.60 closed pinned tab never offers Unload Tab even with a page at its URL");
+
+    NSMenuItem *homeItem = [DPTabContextMenu(homeTab) itemWithTitle:@"Unload Tab"];
+    Check(homeItem != nil && homeItem.enabled, @"1.60 open pinned tab offers enabled Unload Tab");
+    homePage.onDiscard = ^(ArcWebContents *p) { [chromium webContents:p finalizeDiscardRequest:YES]; };
+    Trigger(homeItem);
+    Check(homePage.discardCount == 1 && homePane.closeClicks == 0, @"1.60 open pinned tab unloads via discard");
+    Check([DPTabContextMenu(homeTab) itemWithTitle:@"Unload Tab"] == nil, @"1.60 discarded pinned tab hides Unload Tab");
+
+    NSMenuItem *openItem = [DPTabContextMenu(openTab) itemWithTitle:@"Unload Tab"];
+    Check(openItem != nil && openItem.enabled, @"1.60 untracked open pinned tab falls back to keep-pinned close");
+    Trigger(openItem);
+    Check(openPane.closeClicks == 1 && openPane.styleAtClose == 1 && DPTakeOwnClose(), @"1.60 fallback closes the page but keeps the tab pinned");
+
+    Check([DPTabContextMenu(regTab) itemWithTitle:@"Unload Tab"] != nil, @"1.60 unpinned tab offers Unload Tab");
+    NSString *err = DPUnloadTab.verify(&DPUnloadTab);
+    Check(err == nil, [NSString stringWithFormat:@"1.60 verifies (got: %@)", err]);
+
+    id openAttrs = openPane.retainedController->attributesController;
+    for (id replacement in @[ [DPAttributes160Renamed new], [DPAttributesUnknown new] ]) {
+        openPane.retainedController->attributesController = replacement;
+        err = DPUnloadTab.verify(&DPUnloadTab);
+        Check([err isEqualToString:@"can't tell which pinned tabs are unloaded"],
+              [NSString stringWithFormat:@"%@ fails verify (got: %@)", NSStringFromClass([replacement class]), err]);
+    }
+    openPane.retainedController->attributesController = openAttrs;
+    DPUnloadTab.on = NO;
+    openPane.retainedController->attributesController = [DPAttributesUnknown new];
+    Check(DPUnloadTab.verify(&DPUnloadTab) == nil, @"1.60 unknown attributes pass verify while off");
+    openPane.retainedController->attributesController = openAttrs;
+    DPUnloadTab.on = YES;
+
+    // Minus button: the same attributes tell it which tabs have a page open.
+    DPMinus = [NSImage imageWithSystemSymbolName:@"minus" accessibilityDescription:@"Close"];
+    NSImage *dia = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"Close"];
+    for (_TtC5TabUI14TabContentView *pane in @[ regPane, homePane, openPane, closedPane ]) {
+        pane->$__lazy_storage_$_closeButton = [NSButton new];
+        pane->$__lazy_storage_$_closeButton.image = dia;
+    }
+    [win.contentView layoutSubtreeIfNeeded];
+    Check(!openPane.needsLayout && !closedPane.needsLayout, @"1.60 panes settled layout");
+
+    DPPinnedTabCloseButton.on = NO;
+    Check(DPVerifyPinnedTabMinusButton(&DPPinnedTabMinusButton) == nil, @"1.60 minus button verifies while off");
+    DPPinnedTabCloseButton.on = YES;
+    DPPinnedTabMinusButton.on = YES;
+    err = DPVerifyPinnedTabMinusButton(&DPPinnedTabMinusButton);
+    Check([err isEqualToString:@"open pinned tab has no minus button"], [NSString stringWithFormat:@"1.60 open pinned pane wants the minus button (got: %@)", err]);
+    openPane->$__lazy_storage_$_closeButton.image = DPMinus;
+    homePane->$__lazy_storage_$_closeButton.image = DPMinus;
+    err = DPVerifyPinnedTabMinusButton(&DPPinnedTabMinusButton);
+    Check(err == nil, [NSString stringWithFormat:@"1.60 minus button verifies on open pinned panes only (got: %@)", err]);
+    closedPane->$__lazy_storage_$_closeButton.image = DPMinus;
+    err = DPVerifyPinnedTabMinusButton(&DPPinnedTabMinusButton);
+    Check(err == nil, @"1.60 a closed pinned pane may keep a minus button until it lays out");
+    DPPinnedTabMinusButton.on = NO;
+    err = DPVerifyPinnedTabMinusButton(&DPPinnedTabMinusButton);
+    Check([err isEqualToString:@"tab keeps the minus button"], [NSString stringWithFormat:@"1.60 minus button must go when off (got: %@)", err]);
+    DPPinnedTabMinusButton.on = YES;
+    closedPane->$__lazy_storage_$_closeButton.image = dia;
+    for (id replacement in @[ [DPAttributes160Renamed new], [DPAttributesUnknown new] ]) {
+        openPane.retainedController->attributesController = replacement;
+        err = DPVerifyPinnedTabMinusButton(&DPPinnedTabMinusButton);
+        Check([err isEqualToString:@"can't tell which tabs have a page open"],
+              [NSString stringWithFormat:@"%@ fails minus button verify (got: %@)", NSStringFromClass([replacement class]), err]);
+    }
+    openPane.retainedController->attributesController = openAttrs;
+    DPPinnedTabMinusButton.on = NO;
+    DPPinnedTabCloseButton.on = NO;
+
+    [chromium webContents:regPage didCloseWithSessionID:@40];
+    [chromium webContents:homePage didCloseWithSessionID:@41];
+    [chromium webContents:closedPage didCloseWithSessionID:@42];
     NSApp.delegate = nil;
     win.mockVisible = NO;
     [win close];
@@ -629,7 +861,6 @@ static void TestMultiWindowSyncedAndSharedURL(_TtC3ADK18WebContentChromium *chro
                                                       @{ syncPaneID : @"C" }, @"primary", @"favicon");
     _TtC5TabUI15TabDockItemView *dock2 = MakeDockItem(win2, [NSString stringWithFormat:@"tab(%@)", syncTabID],
                                                       @{ syncPaneID : @"C" }, nil, @"favicon");
-    // Two distinct loaded tabs sharing the exact same URL -> both unload independently via contentPaneID!
     _TtC5TabUI15TabDockItemView *dup1 = MakeDockItem(win1, [NSString stringWithFormat:@"tab(%@)", dup1TabID],
                                                      @{ dup1PaneID : @"C" }, nil, @"favicon");
     _TtC5TabUI15TabDockItemView *dup2 = MakeDockItem(win1, [NSString stringWithFormat:@"tab(%@)", dup2TabID],
@@ -661,14 +892,12 @@ static void TestMultiWindowSyncedAndSharedURL(_TtC3ADK18WebContentChromium *chro
     appDel.appleScriptWindows = @[sw1, sw2];
     NSApp.delegate = appDel;
 
-    // 1. Background-loaded synced pinned tab present in 2 windows (same tabID) -> DPPageByURL deduplicates tabID!
     ArcWebContents *bgSynced = MakePage(nil, nil, @"https://synced.test/", 0, nil);
     NSMenuItem *dedupItem = [DPTabContextMenu(dock2) itemWithTitle:@"Unload Tab"];
     Check(dedupItem != nil && dedupItem.enabled, @"synced pinned tab across 2 windows deduplicates tabID in DPPageByURL");
     [chromium webContents:bgSynced didCloseWithSessionID:@20];
     Check([DPTabContextMenu(dock2) itemWithTitle:@"Unload Tab"] == nil, @"didCloseWithSessionID clears closed page immediately");
 
-    // 2. Shared ArcWebContents visible in win1 -> disabled in win2, enabled once hidden in win1.
     ArcWebContents *sharedPage = MakePage(win1, syncPaneID, @"https://synced.test/", 2, nil);
     NSMenuItem *inWin2Visible = [DPTabContextMenu(dock2) itemWithTitle:@"Unload Tab"];
     Check(inWin2Visible != nil && !inWin2Visible.enabled, @"synced page visible in win1 disables Unload Tab in win2");
@@ -678,14 +907,12 @@ static void TestMultiWindowSyncedAndSharedURL(_TtC3ADK18WebContentChromium *chro
     NSMenuItem *inWin2Hidden = [DPTabContextMenu(dock2) itemWithTitle:@"Unload Tab"];
     Check(inWin2Hidden != nil && inWin2Hidden.enabled, @"synced page hidden in win1 enables Unload Tab in win2");
 
-    // 3. Separate ArcWebContents per window for same contentPaneID -> each window unloads only its own page.
     ArcWebContents *pageWin2 = MakePage(win2, syncPaneID, @"https://synced.test/", 0, nil);
     Trigger([DPTabContextMenu(dock1) itemWithTitle:@"Unload Tab"]);
     Check(sharedPage.discardCount == 1 && pageWin2.discardCount == 0, @"per-window pages unload independently for win1");
     Trigger([DPTabContextMenu(dock2) itemWithTitle:@"Unload Tab"]);
     Check(pageWin2.discardCount == 1, @"per-window pages unload independently for win2");
 
-    // 4. Two loaded tabs sharing exact same URL unload independently via contentPaneID.
     ArcWebContents *dupPage1 = MakePage(win1, dup1PaneID, @"https://dup.test/", 0, nil);
     ArcWebContents *dupPage2 = MakePage(win1, dup2PaneID, @"https://dup.test/", 0, nil);
     Trigger([DPTabContextMenu(dup1) itemWithTitle:@"Unload Tab"]);
@@ -728,7 +955,6 @@ static void TestOffPausedAndVerify(_TtC3ADK18WebContentChromium *chromium) {
     ArcWebContents *page1 = MakePage(win, pane1ID, @"https://off1.test/", 2, nil);
     ArcWebContents *page2 = MakePage(win, pane2ID, @"https://off2.test/", 0, nil);
 
-    // Queue unload-on-hide while ON, then turn OFF before visibility drops -> must NOT discard!
     st2.onFocus = ^(DPTestScriptTab *t) {
         DPUnloadTab.on = NO;
         [page1 setVisibility:0];
@@ -737,13 +963,11 @@ static void TestOffPausedAndVerify(_TtC3ADK18WebContentChromium *chromium) {
     DrainMainQueue();
     Check(page1.discardCount == 0, @"turning tweak off prevents queued unload-on-hide from discarding");
 
-    // While OFF, neither TabView nor TabDockItemView offers Unload Tab, and verify passes.
     Check([DPTabContextMenu(tab1) itemWithTitle:@"Unload Tab"] == nil, @"off state adds no Unload Tab to TabView");
     Check([DPTabContextMenu(dock2) itemWithTitle:@"Unload Tab"] == nil, @"off state adds no Unload Tab to TabDockItemView");
     NSString *offErr = DPUnloadTab.verify(&DPUnloadTab);
     Check(offErr == nil, [NSString stringWithFormat:@"verify passes when off (%@)", offErr]);
 
-    // Turn back ON, verify passes with 0 pinned tabs when dock2 is removed too.
     DPUnloadTab.on = YES;
     [dock2 removeFromSuperview];
     [page1 setVisibility:2];
@@ -757,17 +981,220 @@ static void TestOffPausedAndVerify(_TtC3ADK18WebContentChromium *chromium) {
     [win close];
 }
 
+static void TestNonTabIsolationAndEdgeCases(_TtC3ADK18WebContentChromium *chromium) {
+    DPTestWindow *win = MakeWindow(@"WIN-NONTAB");
+    DPTestWindow *popupWin = MakeWindow(@"WIN-POPUP");
+    NSString *coldTabID = @"D1111111-1111-1111-1111-111111111111";
+    NSString *coldPaneID = @"D1111111-1111-1111-1111-111111111112";
+    NSString *bgTabID = @"D2222222-2222-2222-2222-222222222221";
+    NSString *bgPaneID = @"D2222222-2222-2222-2222-222222222222";
+    NSString *frontTabID = @"D3333333-3333-3333-3333-333333333331";
+    NSString *frontPaneID = @"D3333333-3333-3333-3333-333333333332";
+
+    _TtC5TabUI15TabDockItemView *coldDock = MakeDockItem(win, [NSString stringWithFormat:@"tab(%@)", coldTabID],
+                                                         @{ coldPaneID : @"C" }, nil, @"favicon");
+    _TtC5TabUI15TabDockItemView *bgDock = MakeDockItem(win, [NSString stringWithFormat:@"tab(%@)", bgTabID],
+                                                       @{ bgPaneID : @"C" }, nil, @"favicon");
+    _TtC5TabUI7TabView *frontTab = MakeTabView(win, frontTabID, frontPaneID, @"https://front.test/", NO, NO, @"primary", nil);
+
+    DPTestScriptTab *stCold = MakeScriptTab(coldTabID, @"https://shared-peek.test/");
+    DPTestScriptTab *stBg = MakeScriptTab(bgTabID, @"https://shared-bg.test/");
+    DPTestScriptTab *stFront = MakeScriptTab(frontTabID, @"https://front.test/");
+    DPTestScriptWindow *sw = [DPTestScriptWindow new];
+    sw.windowId = @"WIN-NONTAB";
+    sw.appleScriptTabs = @[stCold, stBg, stFront];
+    sw.activeTab = stFront;
+    DPTestAppDelegate *appDel = [DPTestAppDelegate new];
+    appDel.appleScriptWindows = @[sw];
+    NSApp.delegate = appDel;
+
+    _TtC11ContentPane15ContentPaneView *frontPane = nil;
+    ArcWebContents *frontPage = MakePage(win, frontPaneID, @"https://front.test/", 2, &frontPane);
+    DPPeekCard *peekCard = [[DPPeekCard alloc] initWithFrame:frontPane.bounds];
+    [frontPane addSubview:peekCard];
+    ArcWebContents *peekPage = [ArcWebContents new];
+    peekPage.url = [NSURL URLWithString:@"https://shared-peek.test/"];
+    peekPage.nativeView = [[NSView alloc] initWithFrame:peekCard.bounds];
+    [peekCard addSubview:peekPage.nativeView];
+    [peekPage setVisibility:2];
+    Check(!DPPageIsTracked(peekPage), @"Peek card WebContents inside ContentPaneView is excluded from tracking");
+
+    ArcWebContents *markedPeek = [ArcWebContents new];
+    markedPeek.url = [NSURL URLWithString:@"https://shared-bg.test/"];
+    objc_setAssociatedObject(markedPeek, NSSelectorFromString(@"dp_nonTabWebContents"), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [markedPeek setVisibility:2];
+    Check(!DPPageIsTracked(markedPeek), @"dp_nonTabWebContents marker excludes WebContents before mounting");
+
+    ArcWebContents *popupPage = [ArcWebContents new];
+    popupPage.url = [NSURL URLWithString:@"https://shared-peek.test/"];
+    popupPage.nativeView = [[NSView alloc] initWithFrame:popupWin.contentView.bounds];
+    [popupWin.contentView addSubview:popupPage.nativeView];
+    [popupPage setVisibility:2];
+
+    _TtC18ExtensionSidePanel23WebContentContainerView *extPanel = [[_TtC18ExtensionSidePanel23WebContentContainerView alloc] initWithFrame:NSMakeRect(0, 0, 300, 400)];
+    [win.contentView addSubview:extPanel];
+    ArcWebContents *extPage = [ArcWebContents new];
+    extPage.url = [NSURL URLWithString:@"https://shared-bg.test/"];
+    extPage.nativeView = [[NSView alloc] initWithFrame:extPanel.bounds];
+    [extPanel addSubview:extPage.nativeView];
+    [extPage setVisibility:2];
+
+    _TtC14AssistantPanel18AssistantPanelView *chatPanel = [[_TtC14AssistantPanel18AssistantPanelView alloc] initWithFrame:NSMakeRect(0, 0, 300, 400)];
+    [win.contentView addSubview:chatPanel];
+    ArcWebContents *chatPage = [ArcWebContents new];
+    chatPage.url = [NSURL URLWithString:@"https://shared-peek.test/"];
+    chatPage.nativeView = [[NSView alloc] initWithFrame:chatPanel.bounds];
+    [chatPanel addSubview:chatPage.nativeView];
+    [chatPage setVisibility:2];
+
+    // Dia's own Peek mounts a pane of its own inside its host, so the page sits under a ContentPaneView that is no tab's.
+    DPTestPeekHostView *peekHost = [[DPTestPeekHostView alloc] initWithFrame:win.contentView.bounds];
+    [win.contentView addSubview:peekHost];
+    _TtC11ContentPane15ContentPaneView *peekPane = [[_TtC11ContentPane15ContentPaneView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+    peekPane.contentPaneID = @"D4444444-4444-4444-4444-444444444442";
+    [peekHost addSubview:peekPane];
+    ArcWebContents *nativePeek = [ArcWebContents new];
+    nativePeek.url = [NSURL URLWithString:@"https://shared-peek.test/"];
+    nativePeek.nativeView = [[NSView alloc] initWithFrame:peekPane.bounds];
+    [peekPane addSubview:nativePeek.nativeView];
+    [nativePeek setVisibility:2];
+    Check(!DPPageIsTracked(nativePeek) && DPPageForPane(win, @"D4444444-4444-4444-4444-444444444442") == nil,
+          @"a native Peek's page under its own ContentPaneView is excluded from tracking");
+    [nativePeek setVisibility:0];
+    DPRecordVisiblePanePages();
+    Check(!DPPageIsTracked(nativePeek) && DPPageForPane(win, @"D4444444-4444-4444-4444-444444444442") == nil,
+          @"and recording the visible panes doesn't take it back");
+
+    Check([DPTabContextMenu(coldDock) itemWithTitle:@"Unload Tab"] == nil,
+          @"cold pinned tab never matches Peek, popup, or Side Chat WebContents at same URL");
+
+    ArcWebContents *realBgPage = MakePage(nil, nil, @"https://shared-bg.test/", 0, nil);
+    NSMenuItem *bgItem = [DPTabContextMenu(bgDock) itemWithTitle:@"Unload Tab"];
+    Check(bgItem != nil && bgItem.enabled, @"real background tab matches cleanly despite non-tab WebContents at same URL");
+    Trigger(bgItem);
+    Check(realBgPage.discardCount == 1 && markedPeek.discardCount == 0 && extPage.discardCount == 0 && peekPage.discardCount == 0 && popupPage.discardCount == 0
+              && nativePeek.discardCount == 0,
+          @"only real tab page is discarded; Peek, native Peek, ExtensionSidePanel, and popup pages remain untouched");
+
+    __block BOOL raceSwitched = NO;
+    stCold.onFocus = ^(DPTestScriptTab *t) {
+        raceSwitched = YES;
+        [frontPage setVisibility:0];
+        [frontPage setVisibility:2];
+    };
+    stBg.onFocus = stCold.onFocus;
+    NSMenuItem *raceItem = [DPTabContextMenu(frontTab) itemWithTitle:@"Unload Tab"];
+    Trigger(raceItem);
+    DrainMainQueue();
+    Check(raceSwitched && frontPage.discardCount == 0, @"switching back to visible before async discard prevents unloading visible tab");
+
+    [realBgPage setVisibility:2];
+    [realBgPage setVisibility:0];
+    NSMenuItem *staleDiscardItem = [DPTabContextMenu(bgDock) itemWithTitle:@"Unload Tab"];
+    [chromium webContents:realBgPage finalizeDiscardRequest:YES];
+    NSInteger beforeDiscard = realBgPage.discardCount;
+    Trigger(staleDiscardItem);
+    Check(realBgPage.discardCount == beforeDiscard, @"clicking stale menu item after finalizeDiscardRequest is a no-op");
+
+    [realBgPage setVisibility:2];
+    [realBgPage setVisibility:0];
+    NSMenuItem *staleCloseItem = [DPTabContextMenu(bgDock) itemWithTitle:@"Unload Tab"];
+    [chromium webContents:realBgPage didCloseWithSessionID:@99];
+    Trigger(staleCloseItem);
+    Check(realBgPage.discardCount == beforeDiscard, @"clicking stale menu item after didCloseWithSessionID is a no-op");
+
+    sw.activeTab = MakeScriptTab(@"MISSING-ID", @"https://missing.test/");
+    Check(DPTabBefore(win) == stCold, @"DPTabBefore falls back to first tab when active tab is not in appleScriptTabs");
+
+    DPEphemeralScriptWindow *eph = [DPEphemeralScriptWindow new];
+    eph.windowId = @"WIN-NONTAB";
+    eph.tabIDs = @[ coldTabID, frontTabID ];
+    eph.activeTabID = frontTabID;
+    __block NSString *focusedEphID = nil;
+    __weak DPEphemeralScriptWindow *weakEph = eph;
+    eph.onFocusTabID = ^(NSString *tid) {
+        focusedEphID = tid;
+        weakEph.activeTabID = tid;
+        [frontPage setVisibility:0];
+    };
+    appDel.appleScriptWindows = @[ eph ];
+    NSMenuItem *ephItem = nil;
+    @autoreleasepool {
+        ephItem = [DPTabContextMenu(frontTab) itemWithTitle:@"Unload Tab"];
+    }
+    Check(ephItem != nil && ephItem.enabled, @"front tab with ephemeral AppleScript tabs offers enabled Unload Tab");
+    Trigger(ephItem);
+    DrainMainQueue();
+    Check([focusedEphID isEqualToString:coldTabID] && frontPage.discardCount == 1,
+          @"ephemeral AppleScript wrapper still focuses previous tab and discards front tab after autoreleasepool drain");
+
+    [chromium webContents:frontPage didCloseWithSessionID:@40];
+    [chromium webContents:peekPage didCloseWithSessionID:@41];
+    [chromium webContents:markedPeek didCloseWithSessionID:@42];
+    [chromium webContents:popupPage didCloseWithSessionID:@43];
+    [chromium webContents:extPage didCloseWithSessionID:@44];
+    [chromium webContents:chatPage didCloseWithSessionID:@45];
+    NSApp.delegate = nil;
+    win.mockVisible = NO;
+    popupWin.mockVisible = NO;
+    [win close];
+    [popupWin close];
+}
+
+static void TestTabBeforeInHoldingProfile(void) {
+    DPTestWindow *win = MakeWindow(@"WIN-PROFILES");
+    DPTestScriptTab *a1 = MakeScriptTab(@"E1111111-1111-1111-1111-111111111111", @"https://a1.test/");
+    DPTestScriptTab *a2 = MakeScriptTab(@"E1111111-1111-1111-1111-111111111112", @"https://a2.test/");
+    DPTestScriptTab *b1 = MakeScriptTab(@"E2222222-2222-2222-2222-222222222221", @"https://b1.test/");
+    DPTestScriptTab *b2 = MakeScriptTab(@"E2222222-2222-2222-2222-222222222222", @"https://b2.test/");
+    DPTestScriptTab *b3 = MakeScriptTab(@"E2222222-2222-2222-2222-222222222223", @"https://b3.test/");
+    DPTestScriptProfile *pa = [DPTestScriptProfile new], *pb = [DPTestScriptProfile new];
+    pa.appleScriptTabs = @[a1, a2];
+    pb.appleScriptTabs = @[b1, b2, b3];
+    DPTestScriptWindow *sw = [DPTestScriptWindow new];
+    sw.windowId = @"WIN-PROFILES";
+    sw.appleScriptProfiles = @[pa, pb];
+    sw.activeTab = b2;
+    DPTestAppDelegate *appDel = [DPTestAppDelegate new];
+    appDel.appleScriptWindows = @[sw];
+    NSApp.delegate = appDel;
+
+    Check(DPTabBefore(win) == b3, @"DPTabBefore finds the neighbor in the profile holding the front tab when the window lists none");
+    sw.appleScriptTabs = pa.appleScriptTabs;
+    Check(DPTabBefore(win) == b3, @"DPTabBefore ignores another profile's tabs listed on the window");
+    sw.activeTab = b3;
+    Check(DPTabBefore(win) == b2, @"DPTabBefore steps back inside the holding profile from its last tab");
+    sw.activeTab = a1;
+    Check(DPTabBefore(win) == a2, @"DPTabBefore follows the front tab to the other profile");
+
+    NSApp.delegate = nil;
+    win.mockVisible = NO;
+    [win close];
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        Check(DPTestPeekNamesOnly(NO), @"only this Dia's Peek host class is registered");
+        DPArmTestWatchdog(120);
         DPUnloadTab.install();
         DPUnloadTab.on = YES;
         _TtC3ADK18WebContentChromium *chromium = [_TtC3ADK18WebContentChromium new];
 
+        DPStage("TestRegularAndSidebarPinnedTabs");
         TestRegularAndSidebarPinnedTabs(chromium);
+        DPStage("TestDockAndTopTabPinnedTabs");
         TestDockAndTopTabPinnedTabs(chromium);
+        DPStage("TestDia160Attributes");
+        TestDia160Attributes(chromium);
+        DPStage("TestMultiWindowSyncedAndSharedURL");
         TestMultiWindowSyncedAndSharedURL(chromium);
+        DPStage("TestOffPausedAndVerify");
         TestOffPausedAndVerify(chromium);
+        DPStage("TestNonTabIsolationAndEdgeCases");
+        TestNonTabIsolationAndEdgeCases(chromium);
+        DPStage("TestTabBeforeInHoldingProfile");
+        TestTabBeforeInHoldingProfile();
 
         if (failures) {
             printf("%d unload-tab test(s) failed\n", failures);

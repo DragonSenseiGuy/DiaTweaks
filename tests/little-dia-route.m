@@ -24,9 +24,14 @@ NSString *DPAppSupport(NSString *path) { return [@"/nonexistent" stringByAppendi
 id DPCommandBrowser(void) { return gCommandBrowser; }
 id DPBrowserOfWindow(NSWindow *window) { return [gBrowserByWindow objectForKey:window]; }
 
+static NSEventModifierFlags DPEvent_modifierFlags(id self, SEL _cmd) { return 0; }
+static NSPoint DPEvent_mouseLocation(id self, SEL _cmd) { return NSMakePoint(-100000, -100000); }
+
 void DPExpectLittleDiaWindow(NSRect frame, NSDictionary *noted, void (^missed)(void), void (^claimed)(NSWindow *window)) {
-    [gExpected addObject:@{@"frame" : [NSValue valueWithRect:frame], @"missed" : [missed copy]}];
+    [gExpected addObject:@{@"frame" : [NSValue valueWithRect:frame], @"missed" : [missed copy], @"url" : noted[@"url"] ?: NSNull.null}];
 }
+
+NSNotificationName const DPPatchesDidChangeNotification = @"DPPatchesDidChange";
 
 @interface FakeExtInfo : NSObject
 @property BOOL enabled;
@@ -36,11 +41,15 @@ void DPExpectLittleDiaWindow(NSRect frame, NSDictionary *noted, void (^missed)(v
 
 @interface FakeExtensions : NSObject
 @property BOOL extensionSystemReady;
+@property NSInteger infoProbes;
 @property (nonatomic, strong) FakeExtInfo *info;
 @end
 @implementation FakeExtensions
 - (BOOL)isExtensionSystemReady { return self.extensionSystemReady; }
-- (id)getExtensionInfo:(NSString *)extID { return self.info; }
+- (id)getExtensionInfo:(NSString *)extID {
+    self.infoProbes++;
+    return self.info;
+}
 @end
 
 @interface FakeContext : NSObject
@@ -165,6 +174,9 @@ static void reset(FakeBrowser *browser) {
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        // Held Option sends links to a tab, and the pointer picks the screen: neither may come from the host.
+        DPHookClass(object_getClass(NSEvent.class), @selector(modifierFlags), (IMP)DPEvent_modifierFlags);
+        DPHookClass(object_getClass(NSEvent.class), @selector(mouseLocation), (IMP)DPEvent_mouseLocation);
         gExpected = [NSMutableArray array];
         gOriginalEvents = [NSMutableArray array];
         gOriginalOpenURLs = [NSMutableArray array];
@@ -181,20 +193,18 @@ int main(void) {
         FakeBrowser *browser = [[FakeBrowser alloc] initWithLabel:@"main" ready:YES enabled:YES];
         NSAppleEventDescriptor *nullReply = [NSAppleEventDescriptor nullDescriptor];
 
-        // 1. Standard external GURL event
         reset(browser);
         [manager handleEvent:makeGetURL(@"https://docs.ankiweb.net/intro.html", getpid() + 1, YES) withReplyEvent:nullReply];
         expect(browser.sentPayloads.count == 1 && gOriginalEvents.count == 0, @"external https GURL routes to Little Dia");
         expect([parseJSON(browser.sentPayloads[0])[@"url"] isEqual:@"https://docs.ankiweb.net/intro.html"], @"URL preserved");
+        expect(gExpected.count == 1 && [gExpected[0][@"url"] isEqual:@"https://docs.ankiweb.net/intro.html"], @"the expected window carries its request's URL");
 
-        // 2. Uppercase scheme, unencoded Unicode / spaces / brackets, surrounding whitespace
         reset(browser);
         [manager handleEvent:makeGetURL(@"  HTTPS://jisho.org/search/食べる [1] \n", getpid() + 1, YES) withReplyEvent:nullReply];
         expect(browser.sentPayloads.count == 1 && gOriginalEvents.count == 0, @"trimmed Unicode/spaced URL routes to Little Dia");
         NSString *encoded = parseJSON(browser.sentPayloads[0])[@"url"];
         expect([encoded hasPrefix:@"HTTPS://jisho.org/search/"] && [encoded containsString:@"%20"], @"invalid characters percent-encoded");
 
-        // 3. typeAEList with 1 and 2 URLs
         reset(browser);
         NSAppleEventDescriptor *list1 = [NSAppleEventDescriptor listDescriptor];
         [list1 insertDescriptor:[NSAppleEventDescriptor descriptorWithString:@"https://example.com/one"] atIndex:1];
@@ -207,15 +217,15 @@ int main(void) {
         [list2 insertDescriptor:[NSAppleEventDescriptor descriptorWithString:@"https://example.com/b"] atIndex:2];
         [manager handleEvent:makeEvent(kInternetEventClass, kAEGetURL, list2, getpid() + 1, YES, nil) withReplyEvent:nullReply];
         expect(browser.sentPayloads.count == 2 && gOriginalEvents.count == 0, @"2-item typeAEList routes both URLs to Little Dia");
+        expect(gExpected.count == 2 && [gExpected[0][@"url"] isEqual:@"https://example.com/a"] && [gExpected[1][@"url"] isEqual:@"https://example.com/b"],
+               @"each expected window carries its own link's URL");
 
-        // 4. Non-web schemes and non-GURL events pass through
         reset(browser);
         [manager handleEvent:makeGetURL(@"file:///tmp/notes.html", getpid() + 1, YES) withReplyEvent:nullReply];
         [manager handleEvent:makeGetURL(@"mailto:test@example.com", getpid() + 1, YES) withReplyEvent:nullReply];
         [manager handleEvent:makeEvent(kCoreEventClass, kAEOpenDocuments, [NSAppleEventDescriptor descriptorWithString:@"https://example.com"], getpid() + 1, YES, nil) withReplyEvent:nullReply];
         expect(browser.sentPayloads.count == 0 && gOriginalEvents.count == 3, @"non-web schemes and non-GURL pass straight through");
 
-        // 5. Self-sent event via keySenderPIDAttr stays a tab; target keyAddressAttr == self without spid is still external
         reset(browser);
         [manager handleEvent:makeGetURL(@"https://example.com/self-spid", getpid(), YES) withReplyEvent:nullReply];
         expect(browser.sentPayloads.count == 0 && gOriginalEvents.count == 1, @"self-sent GURL via keySenderPIDAttr stays a tab");
@@ -226,13 +236,11 @@ int main(void) {
         [manager handleEvent:makeEvent(kInternetEventClass, kAEGetURL, [NSAppleEventDescriptor descriptorWithString:@"https://example.com/target-self"], 0, NO, targetSelf) withReplyEvent:nullReply];
         expect(browser.sentPayloads.count == 1 && gOriginalEvents.count == 0, @"incoming GURL targeted at self without spid still routes to Little Dia");
 
-        // 6. External event without keySenderPIDAttr and with bundle-ID address routes to Little Dia
         reset(browser);
         NSAppleEventDescriptor *bundleAddr = [NSAppleEventDescriptor descriptorWithDescriptorType:typeApplicationBundleID data:[@"net.ankiweb.dtop" dataUsingEncoding:NSUTF8StringEncoding]];
         [manager handleEvent:makeEvent(kInternetEventClass, kAEGetURL, [NSAppleEventDescriptor descriptorWithString:@"https://example.com/bundle-addr"], 0, NO, bundleAddr) withReplyEvent:nullReply];
         expect(browser.sentPayloads.count == 1 && gOriginalEvents.count == 0, @"external GURL with bundle-ID addr and no spid routes to Little Dia");
 
-        // 7. Off-tweak invariant and Follow Rules
         reset(browser);
         DPLittleDia.on = NO;
         [manager handleEvent:makeGetURL(@"https://example.com/off", getpid() + 1, YES) withReplyEvent:nullReply];
@@ -245,7 +253,6 @@ int main(void) {
         [delegate application:NSApp openURLs:@[ [NSURL URLWithString:@"https://example.com/rules-delegate"] ]];
         expect(browser.sentPayloads.count == 0 && gOriginalEvents.count == 1 && gOriginalOpenURLs.count == 1, @"Follow Rules passes both GURL and openURLs untouched");
 
-        // 8. AppDelegate application:openURLs: routing, mixed URLs, and fallback
         reset(browser);
         [delegate application:NSApp openURLs:@[ [NSURL URLWithString:@"https://example.com/direct"] ]];
         expect(browser.sentPayloads.count == 1 && gOriginalOpenURLs.count == 0, @"application:openURLs: routes external https URL to Little Dia");
@@ -264,7 +271,6 @@ int main(void) {
                @"application:openURLs: falls back to original when Little Dia is unavailable");
         browser.context.extensions.info.enabled = YES;
 
-        // 9. Fractional saved coordinates round to integer JSON values for chrome.windows.create
         reset(browser);
         DPLittleDiaRemember.on = YES;
         NSRect screenFrame = NSScreen.screens.firstObject ? NSScreen.screens.firstObject.frame : NSMakeRect(0, 0, 1440, 900);
@@ -278,7 +284,6 @@ int main(void) {
             expect([req[@"width"] integerValue] == 801 && [req[@"height"] integerValue] == 601, @"fractional dimensions rounded to integers");
         }
 
-        // 10. Hidden Dia + multiple windows/profiles: DPLinkArrived orders windows out before routing
         reset(browser);
         NSWindow *backWin = invisibleWindow(), *frontWin = invisibleWindow();
         FakeBrowser *frontBrowser = [[FakeBrowser alloc] initWithLabel:@"front" ready:YES enabled:YES];
@@ -298,7 +303,6 @@ int main(void) {
         [frontWin orderOut:nil];
         [backWin orderOut:nil];
 
-        // 11. Incognito/disabled front browser falls back to ready normal window's browser
         reset(browser);
         FakeBrowser *privateBrowser = [[FakeBrowser alloc] initWithLabel:@"private" ready:YES enabled:NO];
         NSWindow *normalWin = invisibleWindow();
@@ -311,7 +315,6 @@ int main(void) {
                @"front browser without extension falls back to ready normal browser");
         [normalWin orderOut:nil];
 
-        // 12. Disabled extension everywhere falls back cleanly and restores put-away windows
         reset(browser);
         FakeBrowser *disabledBrowser = [[FakeBrowser alloc] initWithLabel:@"disabled" ready:YES enabled:NO];
         NSWindow *veiledWin = invisibleWindow();
@@ -323,6 +326,21 @@ int main(void) {
         expect(disabledBrowser.sentPayloads.count == 0 && gOriginalEvents.count == 1 && DPPutAwayWindows().count == 0,
                @"disabled extension everywhere falls back cleanly without sending omnibox input");
         [veiledWin orderOut:nil];
+
+        reset(browser);
+        gReadyCache = -1;
+        browser.context.extensions.infoProbes = 0;
+        expect(DPLittleDiaReady() && DPLittleDiaReady() && DPLittleDiaReady(), @"DPLittleDiaReady reports YES while enabled");
+        expect(browser.context.extensions.infoProbes == 1, @"DPLittleDiaReady memoizes readiness across repeated calls in one run-loop turn");
+        browser.context.extensions.info.enabled = NO;
+        expect(DPLittleDiaReady(), @"memoized readiness holds within the same turn before invalidation");
+        [NSNotificationCenter.defaultCenter postNotificationName:DPPatchesDidChangeNotification object:nil];
+        expect(!DPLittleDiaReady() && browser.context.extensions.infoProbes == 2,
+               @"DPPatchesDidChangeNotification invalidates memoized readiness immediately");
+        browser.context.extensions.info.enabled = YES;
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        expect(DPLittleDiaReady() && browser.context.extensions.infoProbes == 3,
+               @"next run-loop turn refreshes DPLittleDiaReady automatically");
     }
     if (failures) return 1;
     puts("PASS: Little Dia routes GURL, AE lists, Unicode URLs, openURLs, and hidden multi-profile windows");

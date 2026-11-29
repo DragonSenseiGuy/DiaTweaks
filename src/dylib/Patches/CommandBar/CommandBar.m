@@ -1,4 +1,5 @@
 #import "StdPatch/StdPatch.h"
+#import <objc/message.h>
 #import "Patches/CommandBar/Tabs.h"
 #import "Patches/CommandBar/AutoPip.h"
 #import "Patches/CommandBar/HideTab.h"
@@ -7,7 +8,8 @@
 
 extern DPPatch DPCommandBar, DPCommandBarBlur, DPCommandBarDarken, DPCommandBarShadow, DPCommandBarInteractive, DPCommandBarKeepText;
 char DPOverlayKey;
-static char DPLayoutKey, DPHomeKey, DPRecentKey, DPBlankKey, DPSplitKey, DPOwnBarKey, DPLeftTextKey, DPClosedAtKey, DPSeenKey;
+static char DPLayoutKey, DPHomeKey, DPRecentKey, DPBlankKey, DPSplitKey, DPOwnBarKey, DPLeftTextKey, DPClosedAtKey, DPNewGroupAtKey, DPSeenKey, DPSeenSetKey, DPKeptSetKey;
+static char DPAnchorKey, DPShadeShapeKey;
 
 static NSString *const DPHeightKey = @"commandBarHeight", *const DPDarknessKey = @"commandBarDarkness",
                 *const DPBlurRadiusKey = @"commandBarBlurRadius", *const DPBlurWindowKey = @"commandBarBlurWindow",
@@ -17,13 +19,6 @@ static NSString *const DPHeightKey = @"commandBarHeight", *const DPDarknessKey =
 + (id)filterWithType:(NSString *)type;
 @end
 
-NSUserDefaults *DPSettings(void) {
-    static NSUserDefaults *settings;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ settings = [[NSUserDefaults alloc] initWithSuiteName:@"com.diapatches"]; });
-    return settings;
-}
-
 static double DPTuned(NSString *key) {
     static NSDictionary *defaults;
     static dispatch_once_t once;
@@ -31,7 +26,7 @@ static double DPTuned(NSString *key) {
         defaults = @{ DPHeightKey : @0.3, DPDarknessKey : @0.24, DPBlurRadiusKey : @4, DPBlurWindowKey : @NO,
                       DPShadowIntensityKey : @0.3 };
     });
-    return [([DPSettings() objectForKey:key] ?: defaults[key]) doubleValue];
+    return [([DPSettingsDefaults() objectForKey:key] ?: defaults[key]) doubleValue];
 }
 
 NSMenuItem *DPMenuItemTitled(NSMenu *menu, NSString *title) {
@@ -50,31 +45,95 @@ static BOOL DPMatchesShortcut(NSEvent *event, NSMenuItem *item) {
         && [event.charactersIgnoringModifiers caseInsensitiveCompare:item.keyEquivalent] == NSOrderedSame;
 }
 
-static BOOL DPIsShortcut(NSEvent *event, NSString *menuTitle) {
-    if (event.type != NSEventTypeKeyDown && event.type != NSEventTypeKeyUp) return NO;
-    return DPMatchesShortcut(event, DPMenuItemTitled(NSApp.mainMenu, menuTitle));
+static NSMenuItem *DPMainMenuItem(NSString *title) {
+    static NSMapTable<NSString *, NSMenuItem *> *found;
+    if (!found) found = [NSMapTable strongToWeakObjectsMapTable];
+    NSMenuItem *item = [found objectForKey:title];
+    NSMenu *root = item.menu;
+    while (root.supermenu) root = root.supermenu;
+    if (item && root == NSApp.mainMenu && [item.title isEqualToString:title]) return item;
+    item = DPMenuItemTitled(NSApp.mainMenu, title);
+    [found setObject:item forKey:title];
+    return item;
 }
 
-// Tabs already seen or kept on Dia's own page; a closed last tab's replacement is none of them.
-static NSMutableSet<NSString *> *DPSeenTabs, *DPKeptTabs;
+static BOOL DPIsShortcut(NSEvent *event, NSString *menuTitle) {
+    if (event.type != NSEventTypeKeyDown && event.type != NSEventTypeKeyUp) return NO;
+    return DPMatchesShortcut(event, DPMainMenuItem(menuTitle));
+}
 
-static NSString *DPNoteActiveTab(NSWindow *window, id scriptWindow, BOOL *seen) {
-    NSString *active = DPActiveTabIDIn(scriptWindow);
-    DPSeenTabs = DPSeenTabs ?: [NSMutableSet set];
-    if (scriptWindow && !DPGet(window, &DPSeenKey)) {
-        DPSet(window, &DPSeenKey, @YES);
-        for (id tab in [scriptWindow valueForKey:@"appleScriptTabs"]) [DPSeenTabs addObject:DPTabID(tab) ?: @""];
-    }
-    if (seen) *seen = active && [DPSeenTabs containsObject:active];
-    if (active) [DPSeenTabs addObject:active];
+static BOOL DPHasURL(id tab) { return [[DPValueForKey(tab, @"URL") description] length] > 0; }
+
+static BOOL DPTakeStamp(NSWindow *window, const void *key) {
+    NSNumber *at = DPGet(window, key);
+    DPSet(window, key, nil);
+    return at && NSProcessInfo.processInfo.systemUptime - at.doubleValue < 1;
+}
+
+static NSMutableSet<NSString *> *DPWindowSet(NSWindow *window, const void *key);
+
+// Tabs already seen or kept on Dia's own page; a closed last tab's replacement is neither, even when its pane arrives first.
+static NSMutableSet<NSString *> *DPSeenTabs(NSWindow *window) { return DPWindowSet(window, &DPSeenSetKey); }
+static NSMutableSet<NSString *> *DPKeptTabs(NSWindow *window) { return DPWindowSet(window, &DPKeptSetKey); }
+
+static void DPNoteTabs(NSMutableSet<NSString *> *tabs, id scriptWindow) {
+    for (id tab in DPScriptTabs(scriptWindow)) if (DPTabID(tab)) [tabs addObject:DPTabID(tab)];
+}
+
+static void DPForgetClosedTabs(NSWindow *window, id scriptWindow, NSString *active) {
+    id profiles = DPValueForKey(scriptWindow, @"appleScriptProfiles");
+    if (![profiles isKindOfClass:NSArray.class]) return;
+    NSMutableSet *live = [NSMutableSet set];
+    for (id profile in profiles) DPNoteTabs(live, profile);
+    if (!live.count) return;
+    if (active) [live addObject:active];
+    [DPSeenTabs(window) intersectSet:live];
+    [DPKeptTabs(window) intersectSet:live];
+}
+
+static void DPNoteRecent(NSWindow *window, NSString *active) {
     NSArray *recent = DPGet(window, &DPRecentKey);
     if (active && ![recent.lastObject isEqual:active]) DPSet(window, &DPRecentKey, recent.count ? @[ recent.lastObject, active ] : @[ active ]);
+}
+
+static NSString *DPNoteActiveTab(NSWindow *window, id scriptWindow, BOOL *seen) {
+    id activeTab = DPValueForKey(scriptWindow, @"activeTab");
+    NSString *active = DPTabID(activeTab);
+    NSMutableSet *seenTabs = DPSeenTabs(window);
+    if (scriptWindow && !DPGet(window, &DPSeenKey)) {
+        DPSet(window, &DPSeenKey, @YES);
+        DPNoteTabs(seenTabs, scriptWindow);
+    }
+    if (seen) *seen = active && [seenTabs containsObject:active];
+    if (active && (seen || DPHasURL(activeTab))) [seenTabs addObject:active];
+    DPNoteRecent(window, active);
+    DPForgetClosedTabs(window, scriptWindow, active);
     return active;
+}
+
+// A mount names whichever tab Dia calls active as it happens, which can be the one just left, and switching tabs mounts nothing to put that right.
+// Dia mounts its new tab page inside the same event, so clear the script window read here before it looks again.
+void DPNoteFrontTab(NSWindow *window) {
+    DPCommandBarOverlay *overlay = DPGet(window, &DPOverlayKey);
+    if (overlay.openedTab) return;
+    DPNoteRecent(window, DPActiveTabID(window));
+    DPClearScriptWindowCache();
 }
 
 static NSString *DPPreviousTabID(NSWindow *window) {
     NSArray *recent = DPGet(window, &DPRecentKey);
     return recent.count > 1 ? recent.firstObject : nil;
+}
+
+// Left in the recent tabs, a closed bar tab would be the next new tab's previous one and read as a closed last tab.
+void DPCloseBarTab(NSWindow *window, id tab) {
+    NSString *tabID = DPTabID(tab);
+    NSMutableArray *recent = [DPGet(window, &DPRecentKey) mutableCopy];
+    if (tabID && [recent containsObject:tabID]) {
+        [recent removeObject:tabID];
+        DPSet(window, &DPRecentKey, recent.count ? recent : nil);
+    }
+    DPCloseTab(tab);
 }
 
 static NSMutableSet<NSString *> *DPWindowSet(NSWindow *window, const void *key) {
@@ -93,10 +152,15 @@ static BOOL DPInSplit(NSView *view) {
     return NO;
 }
 
-#pragma mark Overlay
-
+// Every keystroke and every row of suggestions asks for the bar's text view; the panel keeps it until Dia replaces one.
 NSTextView *DPBarText(DPCommandBarOverlay *overlay) {
-    return (NSTextView *)DPFindView(overlay.panel, ^BOOL(NSView *view) { return [view isKindOfClass:NSTextView.class]; });
+    static NSMapTable<DPCommandBarOverlay *, NSTextView *> *texts;
+    if (!texts) texts = [NSMapTable weakToWeakObjectsMapTable];
+    NSTextView *text = [texts objectForKey:overlay];
+    if (text && [text isDescendantOf:overlay.panel]) return text;
+    text = (NSTextView *)DPFindView(overlay.panel, ^BOOL(NSView *view) { return [view isKindOfClass:NSTextView.class]; });
+    if (text) [texts setObject:text forKey:overlay];
+    return text;
 }
 
 void DPFocusBar(DPCommandBarOverlay *overlay) {
@@ -114,6 +178,11 @@ static void DPCloseCommandBarPopover(NSWindow *window) {
 static CGFloat DPSuggestionsHeight(NSView *panel) {
     CGFloat height = DPFindView(panel, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaCommandBarSuggestions); }).intrinsicContentSize.height;
     return height > 0 ? height + 8 : 0;
+}
+
+// The bar is placed by the height Dia sets, which Compact Command Bar trims the panel below.
+static CGFloat DPFullHeight(NSView *panel, CGFloat height) {
+    return height + (height == NSHeight(panel.frame) ? DPTrim(panel) : 0);
 }
 
 static NSView *DPCardIn(NSWindow *window) {
@@ -139,8 +208,6 @@ static NSRect DPBarFrame(NSView *view, NSSize size, CGFloat collapsedHeight) {
     return NSMakeRect(round(x), round(y), size.width, size.height);
 }
 
-#pragma mark Shade
-
 // CABackdropLayer is the only blur that reaches GPU-composited web content.
 static CALayer *DPBlurLayer(void) {
     static Class backdropClass, filterClass;
@@ -152,8 +219,8 @@ static CALayer *DPBlurLayer(void) {
     CALayer *backdrop = [backdropClass new];
     id blur = [(id)filterClass filterWithType:@"gaussianBlur"];
     if (!backdrop || !blur) return nil;
-    [blur setValue:@(DPTuned(DPBlurRadiusKey)) forKey:@"inputRadius"];
-    [blur setValue:@YES forKey:@"inputNormalizeEdges"];
+    DPSetValueForKey(blur, @"inputRadius", @(DPTuned(DPBlurRadiusKey)));
+    DPSetValueForKey(blur, @"inputNormalizeEdges", @YES);
     backdrop.filters = @[ blur ];
     return backdrop;
 }
@@ -207,55 +274,85 @@ static NSView *DPAddShade(NSWindow *window, BOOL blur) {
 }
 
 static void DPUpdatePanelShadow(NSView *panel) {
-    if (!panel) return;
-    if (DPCommandBarShadow.on) {
-        NSShadow *shadow = [NSShadow new];
-        shadow.shadowColor = [NSColor colorWithWhite:0 alpha:MIN(MAX(DPTuned(DPShadowIntensityKey), 0), 0.8)];
-        shadow.shadowBlurRadius = 32;
-        shadow.shadowOffset = NSMakeSize(0, 0);
-        panel.shadow = shadow;
-    } else {
-        panel.shadow = nil;
+    if (!panel || !DPCommandBarShadow.on) return (void)(panel.shadow = nil);
+    NSColor *color = [NSColor colorWithWhite:0 alpha:MIN(MAX(DPTuned(DPShadowIntensityKey), 0), 0.8)];
+    if ([panel.shadow.shadowColor isEqual:color]) return;
+    NSShadow *shadow = [NSShadow new];
+    shadow.shadowColor = color;
+    shadow.shadowBlurRadius = 32;
+    panel.shadow = shadow;
+}
+
+// The settings sliders call this on every tick, so change the shade's values in place instead of building it again.
+static void DPRefreshShade(DPCommandBarOverlay *overlay) {
+    Class backdropCls = objc_getClass("CABackdropLayer");
+    for (NSView *view in @[ overlay.windowBlur ?: NSNull.null, overlay.shade ?: NSNull.null ]) {
+        if (![view isKindOfClass:NSView.class]) continue;
+        for (CALayer *layer in view.layer.sublayers) {
+            if (backdropCls && [layer isKindOfClass:backdropCls])
+                DPSetValueForKey(((NSArray *)layer.filters).firstObject, @"inputRadius", @(DPTuned(DPBlurRadiusKey)));
+            else layer.backgroundColor = [NSColor colorWithWhite:0 alpha:DPTuned(DPDarknessKey)].CGColor;
+        }
     }
+    DPUpdatePanelShadow(overlay.panel);
 }
 
 void DPShowShade(DPCommandBarOverlay *overlay) {
-    [overlay.shade removeFromSuperview];
-    [overlay.windowBlur removeFromSuperview];
-    overlay.shade = overlay.windowBlur = nil;
-    DPUpdatePanelShadow(overlay.panel);
     NSString *returnID = DPTabID(overlay.returnTab);
-    if (!returnID || [(NSSet *)DPGet(overlay.host, &DPBlankKey) containsObject:returnID]) return;
-    overlay.windowBlur = DPAddWindowBlur(overlay.panel);
-    overlay.shade = DPAddShade(overlay.host, !overlay.windowBlur);
+    BOOL show = returnID && ![(NSSet *)DPGet(overlay.host, &DPBlankKey) containsObject:returnID];
+    BOOL blur = show && DPCommandBarBlur.on && DPTuned(DPBlurWindowKey);
+    BOOL darken = show && DPCommandBarDarken.on;
+    NSArray *shape = @[ @(blur), @(darken) ];
+    BOOL built = overlay.shade != nil || overlay.windowBlur != nil;
+    if (built != show || ![DPGet(overlay, &DPShadeShapeKey) isEqual:shape]) {
+        DPRemoveShade(overlay);
+        DPSet(overlay, &DPShadeShapeKey, shape);
+        if (show) {
+            overlay.windowBlur = blur ? DPAddWindowBlur(overlay.panel) : nil;
+            overlay.shade = DPAddShade(overlay.host, !overlay.windowBlur);
+        }
+    }
+    DPRefreshShade(overlay);
 }
+
+static void DPFitText(DPCommandBarOverlay *overlay, NSTextView *text);
 
 @implementation DPCommandBarOverlay
 
 - (void)dealloc {
     [_watch invalidate];
     if (_keyMonitor) [NSEvent removeMonitor:_keyMonitor];
+    DPStopWatchingText(self);
 }
 
 - (BOOL)isFlipped { return YES; }
 
+// ⌘L's popover reports another collapsed height than the new tab bar, so both place their top from that window's new tab bar height.
 - (NSRect)frameForPanelSize:(NSSize)size {
-    if (!DPIsKind(self.page, DPDiaPopover)) {
-        // Measure the bar directly because tweaks may clip the panel and launch restore lays it out narrow first.
-        NSView *bar = DPFindView(self.panel, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaCommandBar); });
-        if (!self.collapsedHeight || NSWidth(bar.frame) != self.collapsedWidth) {
-            self.collapsedWidth = NSWidth(bar.frame);
-            self.collapsedHeight = NSHeight(bar.frame) - DPSuggestionsHeight(self.panel);
-        }
-        return DPBarFrame(self, size, self.collapsedHeight);
+    if (DPIsKind(self.page, DPDiaPopover)) {
+        size.width = MIN(652, NSWidth((DPCardIn(self.host) ?: self).bounds) - 28);
+        CGFloat anchor = self.host ? [DPGet(self.host, &DPAnchorKey) doubleValue] : 0, full = DPFullHeight(self.panel, size.height);
+        NSRect frame = DPBarFrame(self, NSMakeSize(size.width, full), anchor ?: full - DPSuggestionsHeight(self.panel));
+        frame.size.height = size.height;
+        return frame;
     }
-    size.width = MIN(652, NSWidth((DPCardIn(self.host) ?: self).bounds) - 28);
-    return DPBarFrame(self, size, size.height - DPSuggestionsHeight(self.panel));
+    // Measure the bar directly because tweaks may clip the panel and launch restore lays it out narrow first.
+    NSView *bar = DPFindView(self.panel, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaCommandBar); });
+    if (!self.collapsedHeight || NSWidth(bar.frame) != self.collapsedWidth) {
+        self.collapsedWidth = NSWidth(bar.frame);
+        self.collapsedHeight = NSHeight(bar.frame) - DPSuggestionsHeight(self.panel) - self.extraHeight;
+    }
+    if (self.host) DPSet(self.host, &DPAnchorKey, @(self.collapsedHeight));
+    return DPBarFrame(self, size, self.collapsedHeight);
 }
 
 - (void)layout {
     [super layout];
-    if (self.panel) self.panel.frame = [self frameForPanelSize:self.panel.frame.size];
+    DPFitText(self, DPBarText(self));
+    if (self.panel) {
+        NSRect target = [self frameForPanelSize:self.panel.frame.size];
+        if (!NSEqualRects(self.panel.frame, target)) self.panel.frame = target;
+    }
     DPPlaceShade(self.shade, self.host);
 }
 
@@ -287,16 +384,44 @@ void DPShowShade(DPCommandBarOverlay *overlay) {
 
 @end
 
-#pragma mark Presenting
+static void DPFitPanel(DPCommandBarOverlay *overlay, NSView *suggestions) {
+    NSView *panel = overlay.panel;
+    CGFloat want = overlay.collapsedHeight + overlay.extraHeight + DPSuggestionsHeight(panel);
+    if (!panel || NSHeight(panel.frame) == want) return;
+    panel.frame = [overlay frameForPanelSize:NSMakeSize(NSWidth(panel.frame), want)];
+    for (NSView *view = suggestions.superview; view && view != panel; view = view.superview) {
+        view.frame = NSMakeRect(0, 0, NSWidth(view.frame), NSHeight(panel.frame));
+        view.needsLayout = YES;
+    }
+    [panel layoutSubtreeIfNeeded];
+}
+
+static CGFloat DPTextHeight(NSTextView *text) {
+    NSTextLayoutManager *modern = text.textLayoutManager;
+    if (!modern) return NSHeight([text.layoutManager usedRectForTextContainer:text.textContainer]);
+    [modern ensureLayoutForRange:modern.documentRange];
+    return NSHeight(modern.usageBoundsForTextContainer);
+}
+
+// The lifted bar has no constraints to grow it, so give it a second line once its text wraps, as Dia's own bar does.
+static void DPFitText(DPCommandBarOverlay *overlay, NSTextView *text) {
+    NSClipView *clip = text.enclosingScrollView.contentView;
+    NSFont *font = text.font;
+    if (!clip || !font || DPIsKind(overlay.page, DPDiaPopover)) return;
+    BOOL wraps = DPTextHeight(text) > 1.5 * (font.ascender - font.descender + font.leading);
+    CGFloat extra = wraps ? overlay.extraHeight ?: NSHeight(clip.bounds) : 0;
+    if (extra == overlay.extraHeight) return;
+    overlay.extraHeight = extra;
+    DPFitPanel(overlay, DPFindView(overlay.panel, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaCommandBarSuggestions); }));
+}
 
 static void DPHideBars(NSView *page, BOOL hidden) {
     NSView *pane = page.superview;
     while (pane && !DPIsKind(pane, DPDiaContentPane)) pane = pane.superview;
     for (NSView *bar in pane.subviews) {
         if (!DPIsKind(bar, DPDiaToolbar) && !DPIsKind(bar, DPDiaBookmarksBar)) continue;
-        if (hidden && !bar.hidden) DPSet(bar, &DPBlankKey, @YES);
-        else if (hidden || !DPGet(bar, &DPBlankKey)) continue;
-        else DPSet(bar, &DPBlankKey, nil);
+        if (hidden ? bar.hidden : !DPGet(bar, &DPBlankKey)) continue;
+        DPSet(bar, &DPBlankKey, hidden ? @YES : nil);
         bar.hidden = hidden;
     }
 }
@@ -322,8 +447,6 @@ BOOL DPHasStrip(NSWindow *window) {
     return DPFindView(window.contentView, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaTabStripTabs) && !view.isHiddenOrHasHiddenAncestor; }) != nil;
 }
 
-static BOOL DPHasURL(id tab);
-
 void DPMakeBlank(NSView *page, NSString *tab, NSString *closing) {
     if (!tab || DPInSplit(page)) return;
     [DPBlanks(page.window) addObject:tab];
@@ -339,14 +462,10 @@ NSView *DPBlankPage(NSWindow *window) {
 }
 
 id DPDismiss(DPCommandBarOverlay *overlay, BOOL closing) {
-    [overlay.watch invalidate];
-    overlay.watch = nil;
+    DPNoteSpare(DPTabID(overlay.openedTab), NO);
+    DPStopWatching(overlay);
     DPShowTabRow(DPTabID(overlay.openedTab), closing);
-    if (overlay.keyMonitor) [NSEvent removeMonitor:overlay.keyMonitor];
-    overlay.keyMonitor = nil;
-    [overlay.shade removeFromSuperview];
-    [overlay.windowBlur removeFromSuperview];
-    overlay.shade = overlay.windowBlur = nil;
+    DPRemoveShade(overlay);
     if (!overlay.host) return nil;
     if (overlay.openedTab) DPStandInForTab(overlay.host, DPTabID(overlay.openedTab));
     if (DPGet(overlay.host, &DPOverlayKey) == overlay) DPSet(overlay.host, &DPOverlayKey, nil);
@@ -365,8 +484,11 @@ id DPDismiss(DPCommandBarOverlay *overlay, BOOL closing) {
 
 static BOOL DPNowhereToGo(DPCommandBarOverlay *overlay) {
     NSWindow *host = overlay.host;
-    id scriptWindow = overlay.returnTab ? DPScriptWindow(host) : nil;
-    return !overlay.returnTab || (!DPScriptTabIn(scriptWindow, DPTabID(overlay.returnTab)) && [[scriptWindow valueForKey:@"appleScriptTabs"] count] < 2);
+    id scriptWindow = overlay.returnTab ? DPScriptWindow(host) : nil, space = scriptWindow;
+    NSString *openedID = DPTabID(overlay.openedTab);
+    // Once another space is in front, the bar's tab and the tab it came from are counted in their own space.
+    if (!DPScriptTabIn(scriptWindow, openedID)) space = DPScriptProfileHolding(scriptWindow, openedID) ?: scriptWindow;
+    return !overlay.returnTab || (!DPScriptTabIn(space, DPTabID(overlay.returnTab)) && DPScriptTabs(space).count < 2);
 }
 
 static id DPDismissCommandBar(DPCommandBarOverlay *overlay) { return DPDismiss(overlay, NO); }
@@ -375,15 +497,15 @@ void DPCancelCommandBar(DPCommandBarOverlay *overlay) {
     if (DPParkSpare(overlay)) return;
     NSView *page = overlay.page;
     BOOL overBlank = overlay.overBlank;
+    NSWindow *window = overlay.host;
     if (DPIsKind(page, DPDiaPopover)) [DPBarText(overlay) doCommandBySelector:@selector(cancelOperation:)];
-    else if (DPCommandBarKeepText.on) DPSet(overlay.host, &DPLeftTextKey, DPBarText(overlay).string.copy);
+    else if (DPCommandBarKeepText.on) DPSet(window, &DPLeftTextKey, DPBarText(overlay).string.copy);
     BOOL nowhereToGo = DPNowhereToGo(overlay);
     id tab = DPDismiss(overlay, !overBlank && !nowhereToGo);
     if (!tab) return;
-    DPNoteSpare(DPTabID(tab), NO);
     // Closing a window's only tab would close the window, and Dia with it.
     if (overBlank || nowhereToGo) DPMakeBlank(page, DPTabID(tab), nil);
-    else DPCloseTab(tab);
+    else DPCloseBarTab(window, tab);
 }
 
 static void DPCloseOnNewLayout(NSWindow *window) {
@@ -394,6 +516,30 @@ static void DPCloseOnNewLayout(NSWindow *window) {
         else if (strip.boolValue != DPHasStrip(window)) DPCancelCommandBar(overlay);
     }
     if (DPSpareIn(window) && DPHasStrip(window)) DPDropSpare(window);
+}
+
+// A result is opening in the bar's tab; a chat loads no page, so Dia emptying the bar counts too.
+static BOOL DPTaken(DPCommandBarOverlay *overlay, id tab) {
+    NSString *url = DPValueForKey(tab, @"URL");
+    return (overlay.picked && !DPBarText(overlay).string.length) || !(url == overlay.startURL || [url isEqual:overlay.startURL]);
+}
+
+// Midway through a swipe between spaces Dia lists no tabs at all. Wait it out, but not for good.
+static BOOL DPSwipeSettling(DPCommandBarOverlay *overlay, id scriptWindow) {
+    NSArray *tabs = DPScriptTabs(scriptWindow);
+    if (!tabs || tabs.count) return overlay.listlessSince = 0, NO;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!overlay.listlessSince) overlay.listlessSince = now;
+    return now - overlay.listlessSince < 3;
+}
+
+static void DPLeaveSpace(DPCommandBarOverlay *overlay, id scriptWindow) {
+    NSString *openedID = DPTabID(overlay.openedTab);
+    id space = DPScriptProfileHolding(scriptWindow, openedID), left = DPScriptTabIn(space, openedID);
+    BOOL close = left && DPHiding() && !overlay.overBlank && !overlay.picked && !DPTaken(overlay, left) && DPScriptTabs(space).count > 1;
+    NSWindow *window = overlay.host;
+    DPDismiss(overlay, close);
+    if (close) DPCloseBarTab(window, left);
 }
 
 static void DPWatchNewTab(DPCommandBarOverlay *overlay, id scriptWindow) {
@@ -408,25 +554,23 @@ static void DPWatchNewTab(DPCommandBarOverlay *overlay, id scriptWindow) {
     DPPlaceShade(overlay.shade, window);
     scriptWindow = scriptWindow ?: DPScriptWindow(window);
     id tab = DPScriptTabIn(scriptWindow, DPTabID(overlay.openedTab));
-    if (!tab) return (void)DPDismissCommandBar(overlay);
+    if (!tab && DPSwipeSettling(overlay, scriptWindow)) return;
+    if (!tab) return DPLeaveSpace(overlay, scriptWindow);
+    overlay.listlessSince = 0;
     NSString *active = DPActiveTabIDIn(scriptWindow);
     if (active && ![active isEqual:DPTabID(tab)] && ![active isEqual:DPTabID(overlay.returnTab)]) {
         NSString *left = DPTabID(overlay.returnTab);
         if (DPParkSpare(overlay)) return DPStandInWhileSwitching(window, DPTabID(tab), left);
         DPDismiss(overlay, YES);
         DPStandInWhileSwitching(window, DPTabID(tab), left);
-        return DPCloseTab(tab);
+        return DPCloseBarTab(window, tab);
     }
     if (overlay.returnTab && !DPScriptTabIn(scriptWindow, DPTabID(overlay.returnTab))) {
         DPDismissCommandBar(overlay);
         return DPFocusTab(tab);
     }
-    // A chat loads no page; Dia empties the bar once it has taken what was typed.
-    BOOL taken = overlay.picked && !DPBarText(overlay).string.length;
-    NSString *url = [tab valueForKey:@"URL"];
-    if (!taken && (url == overlay.startURL || [url isEqual:overlay.startURL])) return;
+    if (!DPTaken(overlay, tab)) return;
     DPDismissCommandBar(overlay);
-    DPNoteSpare(DPTabID(tab), NO);
     DPFocusTab(tab);
 }
 
@@ -448,10 +592,16 @@ static BOOL DPClickSubmits(DPCommandBarOverlay *overlay, NSEvent *event) {
 
 id DPWatchKeys(DPCommandBarOverlay *overlay) {
     __weak DPCommandBarOverlay *weak = overlay;
+    NSTextView *text = DPBarText(overlay);
+    DPStopWatchingText(overlay);
+    if (text)
+        overlay.textWatch = @[ [NSNotificationCenter.defaultCenter addObserverForName:NSTextDidChangeNotification object:text queue:nil usingBlock:^(NSNotification *note) {
+            DPFitText(weak, note.object);
+        }] ];
     NSEventMask mask = NSEventMaskKeyDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown;
     return [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
         DPCommandBarOverlay *overlay = weak;
-        if (!overlay || event.window != overlay.host) return event;
+        if (!overlay || event.window != overlay.host || overlay.host.attachedSheet) return event;
         if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown) return DPHiding() ? DPTabLayoutMouseDown(overlay, event) : event;
         BOOL click = event.type == NSEventTypeLeftMouseUp;
         if (click) DPTabLayoutMouseUp(overlay);
@@ -463,7 +613,7 @@ id DPWatchKeys(DPCommandBarOverlay *overlay) {
         }
         BOOL escape = event.keyCode == 53, close = NO;
         if (!escape && (event.modifierFlags & DPTriggerMods)) {
-            NSMenuItem *closeItem = DPMenuItemTitled(NSApp.mainMenu, @"Close Tab");
+            NSMenuItem *closeItem = DPMainMenuItem(@"Close Tab");
             close = closeItem ? DPMatchesShortcut(event, closeItem)
                               : (event.modifierFlags & DPShortcutMods) == NSEventModifierFlagCommand && event.keyCode == 13;
         }
@@ -529,6 +679,15 @@ static CGFloat DPStyleAsNewTab(NSView *panel) {
     return grown;
 }
 
+// Dia moves its bar from the centre to its place with animations of its own, and opens it inside any animation group; the bar stays put from its first frame.
+static void DPStopMoving(NSView *panel) {
+    CALayer *layer = panel.layer;
+    for (NSString *key in layer.animationKeys) {
+        NSString *path = [(CAPropertyAnimation *)[layer animationForKey:key] keyPath];
+        if ([path hasPrefix:@"position"] || [path hasPrefix:@"bounds"] || [path isEqualToString:@"frame"]) [layer removeAnimationForKey:key];
+    }
+}
+
 static DPCommandBarOverlay *DPLiftBar(NSView *page, id tabBehind) {
     NSWindow *window = page.window;
     NSView *content = window.contentView, *panel = DPFindView(page, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaAssistantPanel); });
@@ -559,33 +718,79 @@ static DPCommandBarOverlay *DPLiftBar(NSView *page, id tabBehind) {
     return overlay;
 }
 
-static BOOL DPHasURL(id tab) { return [[[tab valueForKey:@"URL"] description] length] > 0; }
-
 static void DPCaughtUpSoon(NSWindow *window) {
     __weak NSWindow *weak = window;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ DPDiaCaughtUp(weak); });
+}
+
+static void DPHoldBarTab(DPCommandBarOverlay *overlay) {
+    NSWindow *window = overlay.host;
+    NSString *openedID = DPTabID(overlay.openedTab);
+    BOOL overBlank = overlay.overBlank;
+    if (overlay.returnTab) {
+        DPHideTabRow(openedID, window);
+        DPStandInFor(window, openedID);
+        DPNoteSpare(openedID, YES);
+        DPNoteOpenTab(openedID, YES);
+    } else if (overBlank && DPParksTab(openedID)) {
+        DPFreezeLists(window);
+        DPParkTab(openedID, NO);
+        DPStandInFor(window, openedID);
+    } else if (!overBlank && DPHiding() && !DPHasStrip(window)) {
+        DPHideTabRow(openedID, window);
+        DPStandInFor(window, openedID);
+        DPNoteOpenTab(openedID, YES);
+    } else DPStopExpecting();
+}
+
+// A new tab can open before Dia has named it, and its row can't be hidden by a name it hasn't got.
+static void DPHoldBarTabOnceNamed(DPCommandBarOverlay *overlay, int checks) {
+    if (!checks) return;
+    __weak DPCommandBarOverlay *weak = overlay;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!weak.host) return;
+        if (DPTabID(weak.openedTab)) DPHoldBarTab(weak);
+        else DPHoldBarTabOnceNamed(weak, checks - 1);
+    });
+}
+
+static void DPPresentCommandBar(NSView *page, BOOL overBlank);
+
+// Dia can mount the new tab page a moment before the bar's panel arrives in it.
+static void DPPresentWhenBuilt(NSView *page, BOOL overBlank, int checks) {
+    if (!checks) return;
+    __weak NSView *weak = page;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        NSView *page = weak;
+        if (!DPCommandBar.on || !page.window || DPGet(page, &DPOverlayKey) || DPGet(page, &DPOwnBarKey) || DPGet(page, &DPBlankKey)) return;
+        if (DPFindView(page, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaAssistantPanel); })) DPPresentCommandBar(page, overBlank);
+        else DPPresentWhenBuilt(page, overBlank, checks - 1);
+    });
 }
 
 static void DPPresentCommandBar(NSView *page, BOOL overBlank) {
     NSWindow *window = page.window;
     DPCaughtUpSoon(window);
     DPCloseCommandBarPopover(window);
-    id scriptWindow = DPScriptWindow(window), openedTab = [scriptWindow valueForKey:@"activeTab"];
+    id scriptWindow = DPScriptWindow(window), openedTab = DPValueForKey(scriptWindow, @"activeTab");
     NSString *openedID = DPTabID(openedTab), *returnID = DPPreviousTabID(window);
     NSArray *recent = DPGet(window, &DPRecentKey);
     if (![recent.lastObject isEqual:openedID]) returnID = recent.lastObject;
     id returnTab = overBlank || !returnID ? nil : DPScriptTabIn(scriptWindow, returnID);
-    DPKeptTabs = DPKeptTabs ?: [NSMutableSet set];
-    BOOL hasPage = openedID && !overBlank && (DPHasURL(openedTab) || [DPKeptTabs containsObject:openedID]);
-    BOOL returnsToPage = returnTab && [DPKeptTabs containsObject:returnID] && !DPHasURL(returnTab);
+    NSMutableSet *kept = DPKeptTabs(window);
+    BOOL hasPage = openedID && !overBlank && (DPHasURL(openedTab) || [kept containsObject:openedID]);
+    BOOL returnsToPage = returnTab && [kept containsObject:returnID] && !DPHasURL(returnTab);
     // Keep Dia's own page for tabs with history or splits, since returning mid-switch to a split crashes Dia.
     if (hasPage || returnsToPage || DPInSplit(page) || (!overBlank && [(NSSet *)DPGet(window, &DPSplitKey) containsObject:returnID])) {
-        if (openedID) [DPKeptTabs addObject:openedID];
+        if (openedID) [kept addObject:openedID];
         DPStopExpecting();
         return (void)DPSet(page, &DPOwnBarKey, @YES);
     }
     DPCommandBarOverlay *overlay = openedTab ? DPLiftBar(page, returnTab) : nil;
-    if (!overlay) return DPStopExpecting();
+    if (!overlay) {
+        DPStopExpecting();
+        return DPPresentWhenBuilt(page, overBlank, 8);
+    }
     if (overBlank) {
         [DPBlanks(window) removeObject:openedID];
         DPSet(page, &DPBlankKey, nil);
@@ -597,18 +802,10 @@ static void DPPresentCommandBar(NSView *page, BOOL overBlank) {
     if (left.length) [text selectAll:nil];
     overlay.overBlank = overBlank;
     overlay.openedTab = openedTab;
-    overlay.startURL = [openedTab valueForKey:@"URL"];
+    overlay.startURL = DPValueForKey(openedTab, @"URL");
     DPSet(overlay, &DPLayoutKey, @(DPHasStrip(window)));
-    if (overlay.returnTab) {
-        DPHideTabRow(openedID, window);
-        DPStandInFor(window, openedID);
-        DPNoteSpare(openedID, YES);
-    } else if (overBlank && DPParksTab(openedID)) {
-        DPFreezeLists(window);
-        DPParkTab(openedID, NO);
-        DPStandInFor(window, openedID);
-    } else DPStopExpecting();
-
+    DPHoldBarTab(overlay);
+    if (!openedID) DPHoldBarTabOnceNamed(overlay, 10);
     DPWatch(overlay);
     if (!overlay.returnTab) return DPParkIfSpare(overlay);
     __weak DPCommandBarOverlay *weak = overlay;
@@ -648,18 +845,20 @@ static void DPCloseLeftBlank(NSWindow *window) {
     if (!DPHasURL(blank)) DPCloseTab(blank);
 }
 
-#pragma mark Hooks
-
 static void DPPanel_setFrame(NSView *self, SEL _cmd, NSRect frame) {
-    if ([self.superview isKindOfClass:DPCommandBarOverlay.class]) {
-        DPCommandBarOverlay *overlay = (DPCommandBarOverlay *)self.superview;
-        if (DPIsKind(overlay.page, DPDiaPopover)) {
-            frame.size.height += DPStyleAsNewTab(self);
-            overlay.sizedAt = CACurrentMediaTime();
-        }
-        frame = [overlay frameForPanelSize:frame.size];
+    if (![self.superview isKindOfClass:DPCommandBarOverlay.class]) return DPCallOriginal(DPPanel_setFrame, self, frame);
+    DPCommandBarOverlay *overlay = (DPCommandBarOverlay *)self.superview;
+    if (DPIsKind(overlay.page, DPDiaPopover)) {
+        frame.size.height = DPFullHeight(self, frame.size.height) + DPStyleAsNewTab(self);
+        overlay.sizedAt = CACurrentMediaTime();
     }
-    DPCallOriginal(DPPanel_setFrame, self, frame);
+    frame = [overlay frameForPanelSize:frame.size];
+    [NSAnimationContext beginGrouping];
+    NSAnimationContext.currentContext.duration = 0;
+    NSAnimationContext.currentContext.allowsImplicitAnimation = NO;
+    DPWithoutAnimation(^{ DPCallOriginal(DPPanel_setFrame, self, frame); });
+    [NSAnimationContext endGrouping];
+    DPStopMoving(self);
 }
 
 static DPCommandBarOverlay *DPOverlayAbove(NSView *view) {
@@ -674,15 +873,7 @@ static void DPSuggestions_invalidateIntrinsicContentSize(NSView *self, SEL _cmd)
     if (!overlay || DPIsKind(overlay.page, DPDiaPopover)) return;
     __weak NSView *suggestions = self;
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSView *panel = overlay.panel;
-        CGFloat want = overlay.collapsedHeight + DPSuggestionsHeight(panel);
-        if (!panel || suggestions.intrinsicContentSize.height < 0 || NSHeight(panel.frame) == want) return;
-        panel.frame = [overlay frameForPanelSize:NSMakeSize(NSWidth(panel.frame), want)];
-        for (NSView *view = suggestions.superview; view && view != panel; view = view.superview) {
-            view.frame = NSMakeRect(0, 0, NSWidth(view.frame), NSHeight(panel.frame));
-            view.needsLayout = YES;
-        }
-        [panel layoutSubtreeIfNeeded];
+        if (suggestions.intrinsicContentSize.height >= 0) DPFitPanel(overlay, suggestions);
     });
 }
 
@@ -713,14 +904,19 @@ static BOOL DPCloseStoodIn(NSWindow *window) {
     return YES;
 }
 
+// A click the bar takes never reaches AutoPip's hooks underneath, so it holds PiP itself.
 static BOOL DPClickedNewTab(NSWindow *window) {
     if (!DPCommandBar.on) return NO;
-    if (DPCloseStoodIn(window)) return YES;
-    DPSet(window, &DPClosedAtKey, nil);
-    DPNotMakingSpare();
-    if (DPShowSpare(window) || DPOpenOverBlank(window)) return YES;
-    DPExpectNewTab(window);
-    return NO;
+    BOOL taken = DPCloseStoodIn(window);
+    if (!taken) {
+        DPSet(window, &DPClosedAtKey, nil);
+        DPNotMakingSpare();
+        DPNoteFrontTab(window);
+        taken = DPShowSpare(window) || DPOpenOverBlank(window);
+    }
+    if (taken) DPHoldAutoPip();
+    else DPExpectNewTab(window);
+    return taken;
 }
 
 static void DPNewTabButton_mouseDown(NSView *self, SEL _cmd, NSEvent *event) {
@@ -730,26 +926,56 @@ static void DPNewTabButton_mouseDown(NSView *self, SEL _cmd, NSEvent *event) {
 }
 
 static void DPPlusButton_mouseDown(NSView *self, SEL _cmd, NSEvent *event) {
-    if (!DPHiding() || !DPIsKind(self.superview, DPDiaTabStripTabs) || !DPClickedNewTab(self.window)) DPCallOriginal(DPPlusButton_mouseDown, self, event);
+    if (!DPIsKind(self.superview, DPDiaTabStripTabs) || !DPClickedNewTab(self.window)) DPCallOriginal(DPPlusButton_mouseDown, self, event);
 }
 
 static void DPTabList_backgroundDoubleClick(NSView *self, SEL _cmd, id gesture) {
-    if (!DPHiding() || !DPClickedNewTab(self.window)) DPCallOriginal(DPTabList_backgroundDoubleClick, self, gesture);
+    if (DPOverPinnedHeader(self, gesture) || !DPClickedNewTab(self.window))
+        DPCallOriginal(DPTabList_backgroundDoubleClick, self, gesture);
 }
 
 static BOOL DPToolbarShowing(NSWindow *window);
+
+static BOOL DPResponderInSidePanel(id responder) {
+    if (![responder isKindOfClass:NSView.class]) return NO;
+    for (NSView *view = responder; view; view = view.superview) {
+        if (DPIsKind(view, DPDiaAssistantPanel) || DPIsKind(view, DPDiaChatHeader)) return YES;
+        if (DPIsKind(view, DPDiaPopover) && DPIsFloatingChat(view)) return YES;
+        if ([NSStringFromClass(view.class) containsString:@"ExtensionSidePanel"]) return YES;
+    }
+    return NO;
+}
+
+static BOOL DPTypingElsewhere(NSWindow *window) {
+    NSResponder *responder = window.firstResponder;
+    if (![responder isKindOfClass:NSView.class]) return NO;
+    NSView *view = (NSView *)responder, *blank = DPBlankPage(window);
+    if (blank && [view isDescendantOf:blank]) return NO;
+    if ([view isKindOfClass:NSText.class] || DPResponderInSidePanel(view)) return YES;
+    NSView *peek = DPVisiblePeek(window);
+    return peek && [view isDescendantOf:peek];
+}
+
+static BOOL DPVisiblePeekTakesCommandL(NSWindow *window) {
+    if (DPResponderInSidePanel(window.firstResponder)) return NO;
+    NSView *peek = DPVisiblePeek(window);
+    if (!peek) return NO;
+    SEL closingSel = NSSelectorFromString(@"closing"), toolbarSel = NSSelectorFromString(@"toolbar");
+    if ([peek respondsToSelector:closingSel] && ((BOOL (*)(id, SEL))objc_msgSend)(peek, closingSel)) return NO;
+    return [peek respondsToSelector:toolbarSel] && ((id (*)(id, SEL))objc_msgSend)(peek, toolbarSel) != nil;
+}
 
 static NSEvent *DPCommandBarKey(NSEvent *event) {
     NSWindow *window = event.window;
     if (!DPCommandBar.on || !DPIsKind(window, DPDiaWindow) || window.attachedSheet) return event;
     NSEventModifierFlags mods = event.modifierFlags;
     BOOL hasShortcutMod = (mods & DPTriggerMods) != 0;
-    if (hasShortcutMod && DPIsShortcut(event, @"Close Tab")) DPSet(window, &DPClosedAtKey, @(event.timestamp));
+    if (hasShortcutMod && DPIsShortcut(event, @"Close Tab")) DPSet(window, &DPClosedAtKey, @(NSProcessInfo.processInfo.systemUptime));
     NSSet *blanks = DPGet(window, &DPBlankKey);
     if (blanks.count && DPHiding() && !(mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl))
         && !DPGet(window, &DPOverlayKey) && event.characters.length) {
         unichar ch = [event.characters characterAtIndex:0];
-        if (ch >= 0x20 && ch != 0x7f && [blanks containsObject:DPActiveTabID(window)]) {
+        if (ch >= 0x20 && ch != 0x7f && [blanks containsObject:DPActiveTabID(window)] && !DPTypingElsewhere(window)) {
             DPOpenOverBlank(window);
             return event;
         }
@@ -757,14 +983,16 @@ static NSEvent *DPCommandBarKey(NSEvent *event) {
     if (!hasShortcutMod) return event;
     BOOL newTab = DPIsShortcut(event, @"New Tab");
     if (!(newTab || DPIsShortcut(event, @"Open Command Bar"))) return event;
+    DPCommandBarOverlay *overlay = DPGet(window, &DPOverlayKey);
+    if (!newTab && !overlay && DPVisiblePeekTakesCommandL(window)) return event;
     DPSet(window, &DPClosedAtKey, nil);
     DPNotMakingSpare();
-    DPCommandBarOverlay *overlay = DPGet(window, &DPOverlayKey);
     if (event.isARepeat) {
         if (overlay) DPFocusBar(overlay);
         return nil;
     }
     if (DPWaitForDia(window, event, newTab)) return nil;
+    if (newTab) DPNoteFrontTab(window);
     if (newTab && DPIsKind(overlay.page, DPDiaPopover) && !DPSpareIn(window)) {
         DPExpectNewTab(window);
         return DPHandToDia(window, event, newTab);
@@ -829,12 +1057,13 @@ static void DPPopover_viewDidMoveToWindow(NSView *self, SEL _cmd) {
     DPCommandBarOverlay *overlay = DPGet(self, &DPOverlayKey);
     if (overlay) return (void)DPDismissCommandBar(overlay);
     if (!DPCommandBar.on || !self.window || DPToolbarShowing(self.window) || DPIsFloatingChat(self)) return;
-    overlay = DPLiftBar(self, [DPScriptWindow(self.window) valueForKey:@"activeTab"]);
+    overlay = DPLiftBar(self, DPValueForKey(DPScriptWindow(self.window), @"activeTab"));
     if (overlay) DPShowWhenBuilt(overlay);
 }
 
 static void DPContentPane_viewDidMoveToWindow(NSView *self, SEL _cmd) {
     DPCallOriginal(DPContentPane_viewDidMoveToWindow, self);
+    if (!DPCommandBar.on) return;
     __weak NSWindow *window = self.window;
     if (!window) return;
     id scriptWindow = DPScriptWindow(window);
@@ -856,6 +1085,7 @@ static void DPScheduleLayoutCheck(NSWindow *window) {
 static void DPTabList_viewDidMoveToWindow(NSView *self, SEL _cmd) {
     DPCallOriginal(DPTabList_viewDidMoveToWindow, self);
     DPScheduleLayoutCheck(self.window);
+    if (self.window && (DPHidingATab(self.window) || DPParkingAny())) DPRelayoutLists();
 }
 
 static void DPStrip_viewDidMoveToWindow(NSView *self, SEL _cmd) {
@@ -866,11 +1096,12 @@ static void DPStrip_viewDidMoveToWindow(NSView *self, SEL _cmd) {
 static void DPNewTabPage_viewDidMoveToWindow(NSView *self, SEL _cmd) {
     DPCallOriginal(DPNewTabPage_viewDidMoveToWindow, self);
     NSWindow *window = self.window;
-    if (!window) return;
+    if (!window || !DPCommandBar.on) return;
+    DPClearScriptWindowCache();
     id scriptWindow = DPScriptWindow(window);
     BOOL seen;
     NSString *active = DPNoteActiveTab(window, scriptWindow, &seen);
-    if (!DPCommandBar.on || DPAdoptSpare(window, self)) return;
+    if (DPAdoptSpare(window, self)) return;
     NSString *previous = DPPreviousTabID(window);
     NSMutableSet<NSString *> *blanks = DPGet(window, &DPBlankKey);
     DPCommandBarOverlay *overlay = DPGet(window, &DPOverlayKey);
@@ -878,21 +1109,25 @@ static void DPNewTabPage_viewDidMoveToWindow(NSView *self, SEL _cmd) {
         if (overlay.returnTab) dispatch_async(dispatch_get_main_queue(), ^{ if (overlay.host) DPFocusTab(overlay.returnTab); });
         return;
     }
+    if (overlay.returnTab && [active isEqual:DPTabID(overlay.returnTab)] && ![blanks containsObject:active]) return (void)DPSet(self, &DPOwnBarKey, @YES);
     // Dia opens a closing last tab's replacement before removing it; returning to a closing tab crashes Dia.
-    NSNumber *closedAt = DPGet(window, &DPClosedAtKey);
-    DPSet(window, &DPClosedAtKey, nil);
-    BOOL justClosed = closedAt && NSProcessInfo.processInfo.systemUptime - closedAt.doubleValue < 1;
-    BOOL closing = justClosed || DPIsShortcut(NSApp.currentEvent, @"Close Tab") || (previous && !DPScriptTabIn(scriptWindow, previous));
+    // A tab Dia still reports active after it left every space was closed under it, however it was closed.
+    BOOL gone = seen && DPTabListing(scriptWindow, active) == 0;
+    BOOL closing = gone || DPTakeStamp(window, &DPClosedAtKey) || DPIsShortcut(NSApp.currentEvent, @"Close Tab") || (previous && !DPScriptTabIn(scriptWindow, previous));
     BOOL wasBlank = [blanks containsObject:active];
     if (active && (wasBlank || closing)) {
-        if (!wasBlank && (seen || DPInSplit(self))) {
-            [DPKeptTabs addObject:active];
+        if (!wasBlank && (seen || gone || DPInSplit(self))) {
+            [DPKeptTabs(window) addObject:active];
             DPSet(self, &DPOwnBarKey, @YES);
         } else DPMakeBlank(self, active, previous);
         if (overlay.returnTab && !DPScriptTabIn(scriptWindow, DPTabID(overlay.returnTab))) DPCancelCommandBar(overlay);
         return;
     }
     if (overlay) DPCancelCommandBar(overlay);
+    if (DPTakeStamp(window, &DPNewGroupAtKey)) {
+        DPStopExpecting();
+        return (void)DPSet(self, &DPOwnBarKey, @YES);
+    }
     id blank = [blanks containsObject:previous] ? DPScriptTabIn(scriptWindow, previous) : nil;
     if (blank) {
         [blanks removeObject:previous];
@@ -906,8 +1141,21 @@ static void DPNewTabPage_viewDidMoveToWindow(NSView *self, SEL _cmd) {
     DPPresentCommandBar(self, blank != nil);
 }
 
+static id DPKeyMonitor;
+
+static void DPWatchCommandBarKeys(BOOL on) {
+    if (on == (DPKeyMonitor != nil)) return;
+    if (!on) {
+        [NSEvent removeMonitor:DPKeyMonitor];
+        DPKeyMonitor = nil;
+        return;
+    }
+    DPKeyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) { return DPCommandBarKey(event); }];
+}
+
 static void DPApplyCommandBar(DPPatch *patch) {
     BOOL on = DPCommandBar.on;
+    DPWatchCommandBarKeys(on);
     for (NSWindow *window in NSApp.windows) {
         if (!on) {
             for (NSString *blank in (NSSet *)DPGet(window, &DPBlankKey)) DPHideBlank(blank, NO, window);
@@ -915,6 +1163,13 @@ static void DPApplyCommandBar(DPPatch *patch) {
             DPDropSpare(window);
             DPClearCatchUp(window);
             DPFinishHandOver(window);
+            // Nothing maintains the bar's tab bookkeeping while it is off, so start fresh when it comes back.
+            DPSet(window, &DPSeenKey, nil);
+            DPSet(window, &DPSeenSetKey, nil);
+            DPSet(window, &DPKeptSetKey, nil);
+            DPSet(window, &DPRecentKey, nil);
+            DPSet(window, &DPSplitKey, nil);
+            DPSet(window, &DPAnchorKey, nil);
         }
         DPCommandBarOverlay *overlay = DPGet(window, &DPOverlayKey);
         if (!overlay) continue;
@@ -925,7 +1180,6 @@ static void DPApplyCommandBar(DPPatch *patch) {
         }
         BOOL nowhereToGo = DPNowhereToGo(overlay);
         id tab = DPDismissCommandBar(overlay);
-        DPNoteSpare(DPTabID(tab), NO);
         if (tab && !nowhereToGo) DPCloseTab(tab);
     }
     if (!on) {
@@ -973,16 +1227,34 @@ static NSString *DPVerifyCommandBar(DPPatch *patch) {
     return nil;
 }
 
+static void DPTabContent_closeButtonClicked(NSView *self, SEL _cmd) {
+    if (DPCommandBar.on && self.window) DPSet(self.window, &DPClosedAtKey, @(NSProcessInfo.processInfo.systemUptime));
+    DPCallOriginal(DPTabContent_closeButtonClicked, self);
+}
+
+static void DPNoteMenuAction(NSNotification *note) {
+    NSString *title = [note.userInfo[@"MenuItem"] title];
+    NSWindow *window = DPIsKind(NSApp.keyWindow, DPDiaWindow) ? NSApp.keyWindow : NSApp.mainWindow;
+    if (!DPCommandBar.on || !window) return;
+    if ([title isEqualToString:@"New Tab"]) DPNoteFrontTab(window);
+    BOOL closes = [title hasPrefix:@"Close Tab"] || [title hasPrefix:@"Close Other Tabs"];
+    const void *key = closes ? &DPClosedAtKey : [title hasPrefix:@"New Group"] ? &DPNewGroupAtKey : NULL;
+    if (key) DPSet(window, key, @(NSProcessInfo.processInfo.systemUptime));
+}
+
 static void DPInstallCommandBar(void) {
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) { return DPCommandBarKey(event); }];
+    DPWatchCommandBarKeys(DPCommandBar.on);
+    [NSNotificationCenter.defaultCenter addObserverForName:NSMenuWillSendActionNotification object:nil queue:nil usingBlock:^(NSNotification *note) { DPNoteMenuAction(note); }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         NSWindow *window = note.object;
         DPForgetSpare(window);
         DPClearCatchUp(window);
         DPCommandBarOverlay *old = DPTakeHandOver(window);
-        if (old) DPNoteSpare(DPTabID(DPDismiss(old, NO)), NO);
+        if (old) DPDismiss(old, NO);
         DPCommandBarOverlay *overlay = DPGet(window, &DPOverlayKey);
-        if (overlay) DPNoteSpare(DPTabID(DPDismiss(overlay, NO)), NO);
+        if (!overlay) return;
+        DPNoteOpenTab(DPTabID(overlay.openedTab), NO);
+        DPDismiss(overlay, NO);
     }];
     DPInstallAutoPipHold();
     DPHook(DPDiaPopover, @selector(viewDidMoveToWindow), (IMP)DPPopover_viewDidMoveToWindow);
@@ -997,9 +1269,8 @@ static void DPInstallCommandBar(void) {
     DPHook(DPDiaAssistantPanel, @selector(setFrame:), (IMP)DPPanel_setFrame);
     DPHook(DPDiaCommandBarSuggestions, @selector(invalidateIntrinsicContentSize), (IMP)DPSuggestions_invalidateIntrinsicContentSize);
     DPHook(DPDiaCapabilityButton, @selector(mouseDown:), (IMP)DPCapability_mouseDown);
+    DPHook(DPDiaTabContentView, NSSelectorFromString(@"closeButtonClicked"), (IMP)DPTabContent_closeButtonClicked);
 }
-
-#pragma mark Settings rows
 
 @interface DPCommandBarTuneRow : NSStackView <NSTextFieldDelegate>
 @property(copy) NSString *key;
@@ -1015,10 +1286,11 @@ static void DPInstallCommandBar(void) {
                                                           : round(MIN(MAX(control.doubleValue, 0), self.slider.maxValue));
     self.slider.doubleValue = shown;
     self.field.doubleValue = shown;
-    [DPSettings() setDouble:shown / self.scale forKey:self.key];
+    [DPSettingsDefaults() setDouble:shown / self.scale forKey:self.key];
     for (NSWindow *window in NSApp.windows) {
         DPCommandBarOverlay *overlay = DPGet(window, &DPOverlayKey);
-        if (overlay) DPShowShade(overlay);
+        if (!overlay) continue;
+        DPShowShade(overlay);
         overlay.needsLayout = YES;
     }
 }
@@ -1083,13 +1355,19 @@ static NSView *DPSwitchRow(NSString *title, NSString *key) {
 }
 
 static NSArray<NSView *> *DPCommandBarRows(void) {
-    NSView *darkness = DPSliderRow(@"Darkness", DPDarknessKey, 80, 100, @"%"), *radius = DPSliderRow(@"Blur Radius", DPBlurRadiusKey, 60, 1, @"pt"),
-           *sidebar = DPSwitchRow(@"Blur Sidebar Too", DPBlurWindowKey),
-           *intensity = DPSliderRow(@"Shadow Intensity", DPShadowIntensityKey, 80, 100, @"%");
-    darkness.identifier = @"Darken";
-    radius.identifier = sidebar.identifier = @"Blur";
-    intensity.identifier = @"Shadow";
-    return @[ DPSliderRow(@"Space Above Bar", DPHeightKey, 50, 100, @"%"), radius, sidebar, darkness, intensity ];
+    return @[ DPSliderRow(@"Space Above Bar", DPHeightKey, 50, 100, @"%") ];
+}
+
+static NSArray<NSView *> *DPCommandBarBlurRows(void) {
+    return @[ DPSliderRow(@"Blur Radius", DPBlurRadiusKey, 60, 1, @"pt"), DPSwitchRow(@"Blur Sidebar Too", DPBlurWindowKey) ];
+}
+
+static NSArray<NSView *> *DPCommandBarDarkenRows(void) {
+    return @[ DPSliderRow(@"Darkness", DPDarknessKey, 80, 100, @"%") ];
+}
+
+static NSArray<NSView *> *DPCommandBarShadowRows(void) {
+    return @[ DPSliderRow(@"Shadow Intensity", DPShadowIntensityKey, 80, 100, @"%") ];
 }
 
 static NSMenu *DPCommandBarPositions(void) {
@@ -1114,6 +1392,7 @@ DP_PATCH(DPCommandBar) {
     .choice = @"commandBarPosition",
     .defaultChoice = @"macos",
     .choices = DPCommandBarPositions,
+    .settings = DPSettingList({DPSettingNumber, @"commandBarHeight", .defaultNumber = 0.3, .min = 0, .max = 0.5}),
     .rows = DPCommandBarRows,
     .install = DPInstallCommandBar,
     .apply = DPApplyCommandBar,
@@ -1123,62 +1402,69 @@ DP_PATCH(DPCommandBar) {
 DP_PATCH(DPCommandBarBlur) {
     .key = @"commandBarBlur",
     .defaultOn = YES,
-    .order = 88,
+    .order = 94,
     .title = @"Blur Page Behind",
     .detail = @"Blur the page behind the command bar.",
     .symbol = @"aqi.medium",
     .tint = @"systemOrangeColor",
     .requires = @"commandBar",
-    .section = @"Blur",
+    .section = @"Appearance",
+    .settings = DPSettingList({DPSettingNumber, @"commandBarBlurRadius", .defaultNumber = 4, .min = 0, .max = 60},
+                              {DPSettingBool, @"commandBarBlurWindow", .defaultBool = NO}),
+    .rows = DPCommandBarBlurRows,
     .apply = DPApplyCommandBar,
 };
 
 DP_PATCH(DPCommandBarDarken) {
     .key = @"commandBarDarken",
     .defaultOn = YES,
-    .order = 89,
+    .order = 95,
     .title = @"Darken Page Behind",
     .detail = @"Darken the page behind the command bar.",
     .symbol = @"moon.fill",
     .tint = @"systemOrangeColor",
     .requires = @"commandBar",
-    .section = @"Darken",
+    .section = @"Appearance",
+    .settings = DPSettingList({DPSettingNumber, @"commandBarDarkness", .defaultNumber = 0.24, .min = 0, .max = 0.8}),
+    .rows = DPCommandBarDarkenRows,
     .apply = DPApplyCommandBar,
 };
 
 DP_PATCH(DPCommandBarShadow) {
     .key = @"commandBarShadow",
     .defaultOn = YES,
-    .order = 90,
+    .order = 96,
     .title = @"Shadow Behind Bar",
     .detail = @"Add a shadow behind the command bar so it stands out when Blur and Darken are off, like Arc.",
     .symbol = @"shadow rectangle.fill.on.rectangle.fill",
     .tint = @"systemOrangeColor",
     .requires = @"commandBar",
-    .section = @"Shadow",
+    .section = @"Appearance",
+    .settings = DPSettingList({DPSettingNumber, @"commandBarShadowIntensity", .defaultNumber = 0.3, .min = 0, .max = 0.8}),
+    .rows = DPCommandBarShadowRows,
     .apply = DPApplyCommandBar,
 };
 
 DP_PATCH(DPCommandBarInteractive) {
     .key = @"commandBarInteractive",
     .defaultOn = YES,
-    .order = 91,
+    .order = 92,
     .title = @"Scroll Page Behind",
-    .detail = @"Scroll the page behind the command bar while it's open, like Arc. The pointer doesn't highlight it, and clicking outside closes the bar without clicking the page.",
+    .detail = @"Scroll the page behind the command bar while it’s open, like Arc. The pointer doesn’t highlight it, and clicking outside closes the bar without clicking the page.",
     .symbol = @"cursorarrow.rays",
     .tint = @"systemOrangeColor",
     .requires = @"commandBar",
-    .section = @"Interaction",
+    .section = @"Behavior",
     .apply = DPApplyCommandBar,
 };
 
 DP_PATCH(DPCommandBarKeepText) {
     .key = @"commandBarKeepText",
-    .order = 92,
+    .order = 93,
     .title = @"Remember What You Typed",
     .detail = @"Bring back what you typed when you open the bar again after Escape, selected so you can carry on or type over it.",
     .symbol = @"text.cursor",
     .tint = @"systemOrangeColor",
     .requires = @"commandBar",
-    .section = @"Typing",
+    .section = @"Behavior",
 };

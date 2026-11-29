@@ -3,34 +3,39 @@
 
 enum { DPPeekPageVisible = 2 };
 
-static char DPPeekLastActiveKey;
+@interface NSView (DPPeekToolbarRefresh)
+- (void)refresh;
+@end
+
+static char DPPeekLastActiveKey, DPPeekLastTabsKey;
 static BOOL DPPeekSyncing;
 static NSTimer *DPPeekSyncTimer;
+
+static void DPPeekAddTabIDs(NSMutableSet<NSString *> *ids, id owner) {
+    NSArray *tabs = DPValueForKey(owner, @"appleScriptTabs");
+    if (![tabs isKindOfClass:NSArray.class]) return;
+    for (id tab in tabs) {
+        NSString *tabID = DPTabID(tab);
+        if (tabID) [ids addObject:tabID];
+    }
+}
 
 static NSSet<NSString *> *DPPeekOpenTabIDs(id scriptWindow, NSString *active) {
     if (!scriptWindow || !active) return nil;
     NSMutableSet<NSString *> *openIDs = [NSMutableSet set];
-    NSArray *tabs = [scriptWindow respondsToSelector:@selector(appleScriptTabs)] ? [scriptWindow valueForKey:@"appleScriptTabs"] : nil;
-    for (id tab in [tabs isKindOfClass:NSArray.class] ? tabs : @[]) {
-        NSString *tabID = DPTabID(tab);
-        if (tabID) [openIDs addObject:tabID];
-    }
-    if ([scriptWindow respondsToSelector:@selector(appleScriptProfiles)]) {
-        NSArray *profiles = [scriptWindow valueForKey:@"appleScriptProfiles"];
-        for (id profile in [profiles isKindOfClass:NSArray.class] ? profiles : @[]) {
-            NSArray *ptabs = [profile respondsToSelector:@selector(appleScriptTabs)] ? [profile valueForKey:@"appleScriptTabs"] : nil;
-            for (id tab in [ptabs isKindOfClass:NSArray.class] ? ptabs : @[]) {
-                NSString *tabID = DPTabID(tab);
-                if (tabID) [openIDs addObject:tabID];
-            }
-        }
-    }
+    DPPeekAddTabIDs(openIDs, scriptWindow);
+    NSArray *profiles = DPValueForKey(scriptWindow, @"appleScriptProfiles");
+    if ([profiles isKindOfClass:NSArray.class])
+        for (id profile in profiles) DPPeekAddTabIDs(openIDs, profile);
     return [openIDs containsObject:active] ? openIDs : nil;
 }
 
 static void DPPeekSyncAllWindows(void) {
     NSArray<DPPeekCard *> *all = DPPeekAllCards(nil);
-    if (!all.count) return DPPeekUpdateSyncTimer();
+    if (!all.count) {
+        DPPeekHandoffSync();
+        return DPPeekUpdateSyncTimer();
+    }
     NSMutableArray<NSWindow *> *windows = [NSMutableArray array];
     for (DPPeekCard *peek in all) {
         if (peek.closing) continue;
@@ -39,12 +44,15 @@ static void DPPeekSyncAllWindows(void) {
         else if (![windows containsObject:owner]) [windows addObject:owner];
     }
     for (NSWindow *window in windows) DPPeekSyncTabs(window);
+    for (DPPeekCard *peek in all)
+        if (!peek.closing && !peek.isHiddenOrHasHiddenAncestor && [peek.toolbar respondsToSelector:@selector(refresh)]) [peek.toolbar refresh];
+    DPPeekHandoffSync();
     DPPeekUpdateSyncTimer();
 }
 
 void DPPeekUpdateSyncTimer(void) {
-    BOOL live = NO;
-    for (DPPeekCard *peek in DPPeekAllCards(nil))
+    BOOL live = DPPeekHandoffActive();
+    if (!live) for (DPPeekCard *peek in DPPeekAllCards(nil))
         if (!peek.closing) { live = YES; break; }
     if (!live) {
         [DPPeekSyncTimer invalidate];
@@ -53,30 +61,53 @@ void DPPeekUpdateSyncTimer(void) {
     }
     if (DPPeekSyncTimer) return;
     DPPeekSyncTimer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) { DPPeekSyncAllWindows(); }];
+    DPPeekSyncTimer.tolerance = 0.05;
     [NSRunLoop.mainRunLoop addTimer:DPPeekSyncTimer forMode:NSRunLoopCommonModes];
 }
 
 void DPPeekCloseForSource(id source) {
     if (!source) return;
+    DPPeekCoolForSource(source);
     for (DPPeekCard *peek in DPPeekAllCards(nil))
-        if (!peek.closing && peek.source == source) [peek close:DPPeekClose];
+        if (!peek.closing && peek.source == source) {
+            DPPeekChatDetachQuiet(peek);
+            [peek close:DPPeekClose];
+        }
     DPPeekUpdateSyncTimer();
+}
+
+static BOOL DPPeekCardsSettled(NSWindow *window, NSArray<DPPeekCard *> *cards, NSString *active, NSSet<NSString *> *openIDs) {
+    for (DPPeekCard *peek in cards) {
+        if (peek.closing) continue;
+        if ((peek.hadSource && !peek.source) || !peek.originTabID || ![openIDs containsObject:peek.originTabID]) return NO;
+        BOOL visible = [active isEqual:peek.originTabID];
+        if (visible ? (peek.isHiddenOrHasHiddenAncestor || peek.window != window) : (!peek.hidden || peek.superview != window.contentView))
+            return NO;
+    }
+    return YES;
 }
 
 void DPPeekSyncTabs(NSWindow *window) {
     if (!window || DPPeekSyncing) return;
     NSArray<DPPeekCard *> *cards = DPPeekAllCards(window);
-    if (!cards.count) return DPPeekUpdateSyncTimer();
+    if (!cards.count && !DPPeekHandoffActive()) return DPPeekUpdateSyncTimer();
     DPPeekSyncing = YES;
     @try {
         id scriptWindow = DPScriptWindow(window);
         NSString *active = scriptWindow ? DPActiveTabIDIn(scriptWindow) : DPActiveTabID(window);
+        if (active) DPPeekHandoffSelectionChanged(window, active);
+        // A cover outliving its card only needs the selection check; its own dismissal stops the timer.
+        if (!cards.count) return;
         NSString *lastActive = DPGet(window, &DPPeekLastActiveKey);
-        if (active && ![active isEqual:lastActive]) {
+        BOOL sameActive = active && [active isEqual:lastActive];
+        if (active != lastActive && !sameActive) {
             DPSet(window, &DPPeekLastActiveKey, active);
-            if (lastActive) DPPeekCoolIn(window);
+            if (active && lastActive) DPPeekCoolIn(window);
         }
         NSSet<NSString *> *openIDs = (scriptWindow && active) ? DPPeekOpenTabIDs(scriptWindow, active) : nil;
+        NSSet<NSString *> *lastOpenIDs = DPGet(window, &DPPeekLastTabsKey);
+        if (sameActive && openIDs && [openIDs isEqualToSet:lastOpenIDs] && DPPeekCardsSettled(window, cards, active, openIDs)) return;
+        DPSet(window, &DPPeekLastTabsKey, openIDs);
         DPPeekCard *toShow = nil;
         for (DPPeekCard *peek in cards) {
             if (peek.closing) continue;
@@ -118,14 +149,18 @@ static void DPPeekHookIfPresent(const char *className, SEL sel, IMP imp) {
     if (cls && class_getInstanceMethod(cls, sel)) DPHookClass(cls, sel, imp);
 }
 
+static void DPPeekSyncWindowOf(NSView *view) {
+    if (DPPeek.on && view.window && DPPeekHasCards()) DPPeekSyncTabs(view.window);
+}
+
 static void DPPeekPane_viewDidMoveToWindow(NSView *self, SEL _cmd) {
     DPCallOriginal(DPPeekPane_viewDidMoveToWindow, self);
-    if (DPPeek.on && self.window && DPPeekHasCards()) DPPeekSyncTabs(self.window);
+    DPPeekSyncWindowOf(self);
 }
 
 static void DPPeekNewTab_viewDidMoveToWindow(NSView *self, SEL _cmd) {
     DPCallOriginal(DPPeekNewTab_viewDidMoveToWindow, self);
-    if (DPPeek.on && self.window && DPPeekHasCards()) DPPeekSyncTabs(self.window);
+    DPPeekSyncWindowOf(self);
 }
 
 static void DPPeekRunMain(void (^work)(void)) {
@@ -133,34 +168,50 @@ static void DPPeekRunMain(void (^work)(void)) {
     else dispatch_async(dispatch_get_main_queue(), work);
 }
 
+static BOOL DPPeekIsVisibleSource(id page) {
+    for (DPPeekCard *peek in DPPeekAllCards(nil))
+        if (!peek.closing && !peek.isHiddenOrHasHiddenAncestor && peek.source == page) return YES;
+    return NO;
+}
+
 static void DPPeekPage_setVisibility(id self, SEL _cmd, NSInteger visibility) {
     DPCallOriginal(DPPeekPage_setVisibility, self, visibility);
-    if (!DPPeek.on || visibility != DPPeekPageVisible) return;
+    if (!DPPeek.on || !DPPeekHasCards()) return;
     __weak id weak = self;
+    BOOL appeared = visibility == DPPeekPageVisible;
     DPPeekRunMain(^{
-        if (DPPeek.on && DPPeekHasCards() && weak && !DPPeekCardForPage(weak)) DPPeekSyncAllWindows();
+        if (!DPPeek.on || !DPPeekHasCards() || !weak) return;
+        BOOL stale = appeared ? !DPPeekCardForPage(weak) : DPPeekIsVisibleSource(weak);
+        if (stale) DPPeekSyncAllWindows();
     });
+}
+
+static void DPPeekCloseForPageOrSource(id page) {
+    if (!page) return;
+    DPPeekCloseForSource(page);
+    DPPeekCard *own = DPPeekCardForPage(page);
+    if (own && !own.closing) [own close:DPPeekClose];
 }
 
 static void DPPeekPage_close(id self, SEL _cmd) {
     DPCallOriginal(DPPeekPage_close, self);
     if (!DPPeek.on) return;
     __weak id weak = self;
-    DPPeekRunMain(^{ if (DPPeek.on && DPPeekHasCards() && weak) DPPeekCloseForSource(weak); });
+    DPPeekRunMain(^{ if (DPPeek.on && (DPPeekHasCards() || DPPeekHasWarm()) && weak) DPPeekCloseForPageOrSource(weak); });
 }
 
 static void DPPeekPage_closeTiming(id self, SEL _cmd, NSInteger timing) {
     DPCallOriginal(DPPeekPage_closeTiming, self, timing);
     if (!DPPeek.on) return;
     __weak id weak = self;
-    DPPeekRunMain(^{ if (DPPeek.on && DPPeekHasCards() && weak) DPPeekCloseForSource(weak); });
+    DPPeekRunMain(^{ if (DPPeek.on && (DPPeekHasCards() || DPPeekHasWarm()) && weak) DPPeekCloseForPageOrSource(weak); });
 }
 
 static void DPPeekWebContent_finalizeDiscard(id self, SEL _cmd, id page, BOOL discarded) {
     DPCallOriginal(DPPeekWebContent_finalizeDiscard, self, page, discarded);
     if (!DPPeek.on || !discarded || !page) return;
     __weak id weak = page;
-    DPPeekRunMain(^{ if (DPPeek.on && DPPeekHasCards() && weak) DPPeekCloseForSource(weak); });
+    DPPeekRunMain(^{ if (DPPeek.on && (DPPeekHasCards() || DPPeekHasWarm()) && weak) DPPeekCloseForSource(weak); });
 }
 
 void DPPeekInstallSelection(void) {

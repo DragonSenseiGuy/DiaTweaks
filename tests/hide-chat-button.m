@@ -2,6 +2,7 @@
 
 DPPatch *const *DPPatches;
 NSUInteger DPPatchCount;
+BOOL DPTesting = YES;
 
 void DPAddLaunchFlag(NSString *flag) {}
 void DPDropLaunchFlag(NSString *flag) {}
@@ -9,6 +10,7 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {}
 void DPInstallAIRows(void) {}
 void DPApplyAIRows(void) {}
 void DPDismissConnectAppPrompts(void) {}
+BOOL DPIsSingleAppUpsellBar(NSView *view) { return NO; }
 BOOL DPShortcutRecording(void) { return NO; }
 BOOL DPSavedOn(DPPatch *patch) { return NO; }
 void DPOnLaunch(void (^block)(void)) {}
@@ -40,6 +42,11 @@ void DPOnLaunch(void (^block)(void)) {}
 @end
 
 static int failures;
+
+// Counts how often the hide rules are asked, so a cached miss can be measured instead of timed.
+static int gHideChecks;
+static BOOL DPCountedHide(NSView *view) { gHideChecks++; return NO; }
+static DPPatch DPCountedPatch = { .key = @"countedHide", .hides = DPCountedHide };
 
 static void check(const char *what, BOOL ok) {
     if (!ok) printf("FAIL: %s\n", what), failures++;
@@ -90,9 +97,7 @@ int main(void) {
         _TtC13NavigationBar26NavigationBarCapsuleButton *askByIconOnly = makeAskCapsule(NO, YES, nil, @"Ask");
         // 1.58.1+/1.59.0 "Ask" capsule button matched by didClickAskButton: action (e.g. Split View tooltip)
         _TtC13NavigationBar26NavigationBarCapsuleButton *askByAction = makeAskCapsule(YES, NO, @"Chat with these tabs", @"Chat with Tabs");
-        // Capsule button matched by tooltip only
         _TtC13NavigationBar26NavigationBarCapsuleButton *askByTooltip = makeAskCapsule(NO, NO, @"Chat with this tab", @"Chat about…");
-        // Already hidden by Dia before tweak turns on (e.g. New Tab Page)
         _TtC13NavigationBar26NavigationBarCapsuleButton *diaHiddenAsk = makeAskCapsule(YES, YES, nil, @"Ask");
         diaHiddenAsk.hidden = YES;
 
@@ -108,13 +113,11 @@ int main(void) {
             [toolbar addSubview:v];
         [window.contentView addSubview:toolbar];
 
-        // Tab hover card action button for Turn Off AI
         _TtC5TabUI21TabPopoverActionsView *popoverActions = [[_TtC5TabUI21TabPopoverActionsView alloc] initWithFrame:NSMakeRect(0, 0, 120, 30)];
         NSButton *cardChat = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 24, 24)];
         cardChat.accessibilityLabel = @"Chat with this tab";
         [popoverActions addSubview:cardChat];
 
-        // Direct predicate checks
         check("DPIsChatButton matches legacy label button", DPIsChatButton(legacyChat));
         check("DPIsChatButton matches Ask capsule by chat fill subview", DPIsChatButton(askByIconOnly));
         check("DPIsChatButton matches Ask capsule by didClickAskButton: action", DPIsChatButton(askByAction));
@@ -126,7 +129,6 @@ int main(void) {
         check("DPIsAIView matches TabPopoverActionsView chat button", DPIsAIView(cardChat));
         check("DPIsAIView ignores non-chat capsules", !DPIsAIView(shareCapsule) && !DPIsAIView(exportCapsule) && !DPIsAIView(popupCapsule));
 
-        // Off-tweak invariant: layout does nothing while both tweaks are off
         [toolbar layout];
         check("off at launch keeps visible chat buttons visible",
               !legacyChat.hidden && !askByIconOnly.hidden && !askByAction.hidden && !askByTooltip.hidden);
@@ -134,7 +136,6 @@ int main(void) {
         check("off at launch keeps DPSuppressed empty", DPSuppressed.count == 0);
         check("off at launch verifies clean", !DPVerifyHides(&DPHideChatButton) && !DPVerifyHides(&DPTurnOffAI));
 
-        // Hide Chat Button ON
         DPHideChatButton.on = YES;
         DPApplyHides(&DPHideChatButton);
         check("Hide Chat Button hides legacy + all Ask capsule variants",
@@ -155,7 +156,6 @@ int main(void) {
         }));
         check("Hide Chat Button verifies clean while on", !DPVerifyHides(&DPHideChatButton));
 
-        // Turn Off AI ON while Hide Chat Button turns OFF -> buttons stay hidden
         DPTurnOffAI.on = YES;
         DPApplyHides(&DPTurnOffAI);
         DPHideChatButton.on = NO;
@@ -164,7 +164,6 @@ int main(void) {
               legacyChat.hidden && askByIconOnly.hidden && askByAction.hidden && askByTooltip.hidden);
         check("Turn Off AI verifies clean while on", !DPVerifyHides(&DPTurnOffAI));
 
-        // Turn Off AI OFF -> restores ONLY buttons we hid, leaving Dia-hidden button hidden
         DPTurnOffAI.on = NO;
         DPApplyHides(&DPTurnOffAI);
         check("turning both off restores all visible chat/Ask buttons",
@@ -173,7 +172,6 @@ int main(void) {
         check("turning both off clears DPSuppressed", DPSuppressed.count == 0);
         check("turning both off verifies clean", !DPVerifyHides(&DPHideChatButton) && !DPVerifyHides(&DPTurnOffAI));
 
-        // Turn Off AI alone ON -> hides all chat/Ask buttons and TabPopoverActionsView button
         DPTurnOffAI.on = YES;
         DPApplyHides(&DPTurnOffAI);
         DPEnforceHides(popoverActions);
@@ -185,6 +183,56 @@ int main(void) {
         DPApplyHides(&DPTurnOffAI);
         check("Turn Off AI off restores card chat button and Ask capsules",
               !cardChat.hidden && !askByIconOnly.hidden && !askByAction.hidden && !askByTooltip.hidden && diaHiddenAsk.hidden && DPSuppressed.count == 0);
+
+        // A view the rules passed over must be looked at again once it could match: Dia labels its views late.
+        DPHideChatButton.on = YES;
+        DPApplyHides(&DPHideChatButton);
+        _TtC13NavigationBar26NavigationBarCapsuleButton *lateIcon = makeAskCapsule(NO, NO, nil, @"Ask");
+        NSView *lateLabel = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 20, 20)];
+        [toolbar addSubview:lateIcon];
+        [toolbar addSubview:lateLabel];
+        DPEnforceHides(toolbar);
+        check("a capsule without a chat fill icon stays visible", !lateIcon.hidden && !lateLabel.hidden);
+        NSView *lateHolder = [[NSView alloc] initWithFrame:NSZeroRect];
+        NSImageView *lateChatFill = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        lateChatFill.accessibilityLabel = @"chat fill";
+        [lateHolder addSubview:lateChatFill];
+        [lateIcon addSubview:lateHolder];
+        DPEnforceHides(toolbar);
+        check("a chat fill icon added after the first look still hides its capsule", lateIcon.hidden);
+        lateLabel.accessibilityLabel = @"Chat with this tab";
+        DPEnforceHides(toolbar);
+        check("a label set after the first look still hides its view", lateLabel.hidden);
+        DPHideChatButton.on = NO;
+        DPApplyHides(&DPHideChatButton);
+
+        // Unmatched views are the ones a layout pass spends its time on, so they are remembered until they change.
+        DPPatch *counted[] = { &DPCountedPatch };
+        DPPatches = counted;
+        DPPatchCount = 1;
+        DPCountedPatch.on = YES;
+        DPApplyHides(&DPCountedPatch);
+        _TtC13NavigationBar17NavigationBarView *plain = [[_TtC13NavigationBar17NavigationBarView alloc] initWithFrame:NSMakeRect(0, 0, 600, 40)];
+        for (NSInteger i = 0; i < 300; i++) {
+            NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)];
+            [view addSubview:[NSImageView new]];
+            [plain addSubview:view];
+        }
+        // 300 views, each holding one image view, so 601 views in the tree.
+        gHideChecks = 0;
+        DPEnforceHides(plain);
+        int firstPass = gHideChecks;
+        for (int pass = 0; pass < 49; pass++) DPEnforceHides(plain);
+        check("every view is checked once, not once per layout pass", firstPass >= 601 && gHideChecks == firstPass);
+        [[plain.subviews firstObject] addSubview:[NSImageView new]];
+        DPEnforceHides(plain);
+        check("a view that gains a subview is checked again", gHideChecks > firstPass);
+        DPTesting = NO;
+        check("DPAnyHidesOn stays YES on the cached production path while a hide patch is on", DPAnyHidesOn());
+        DPCountedPatch.on = NO;
+        DPApplyHides(&DPCountedPatch);
+        check("DPAnyHidesOn flips to NO on the cached production path once every hide patch is off", !DPAnyHidesOn());
+        DPTesting = YES;
     }
     if (failures) return 1;
     puts("PASS: hide-chat-button");

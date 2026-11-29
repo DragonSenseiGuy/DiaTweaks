@@ -4,6 +4,7 @@ enum { DPDismiss = 2 };
 
 static NSImage *DPMinus;
 static char DPDiaImageKey;
+static BOOL DPMinusShown;
 
 static id DPMinusController(NSView *content) {
     NSView *tab = DPEnclosingTab(content);
@@ -22,17 +23,17 @@ static NSButton *DPCloseButton(NSView *content) {
 
 static void DPContent_layout(NSView *self, SEL _cmd) {
     DPCallOriginal(DPContent_layout, self);
-    NSButton *button = DPCloseButton(self);
-    if (!button) return;
     BOOL on = DPMinusOn();
-    if (!on && !DPGet(button, &DPDiaImageKey)) return;
+    if (!on && !DPMinusShown) return;
+    NSButton *button = DPCloseButton(self);
+    if (!button || (!on && !DPGet(button, &DPDiaImageKey))) return;
     NSImage *dia = DPDiaValue(button, &DPDiaImageKey, button.image);
     if (!dia) {
         if (!on) DPSet(button, &DPDiaImageKey, nil);
         return;
     }
     BOOL minus = on && DPMinusController(self);
-    if (minus) DPOverride(button, &DPDiaImageKey, dia, DPMinus);
+    if (minus) DPOverride(button, &DPDiaImageKey, dia, DPMinus), DPMinusShown = YES;
     else if (DPGet(button, &DPDiaImageKey)) DPSet(button, &DPDiaImageKey, nil);
     NSImage *shown = minus ? DPMinus : dia;
     if (button.image != shown) button.image = shown;
@@ -54,7 +55,7 @@ static NSString *DPVerifyPinnedTabMinusButton(DPPatch *patch) {
         if (!controller || !button || content.needsLayout) continue;
         if (!DPIvar(controller, "attributesController")) return @"can't tell which tabs have a page open";
         id attributes = DPAttributes(content);
-        if (attributes && !(DPIvar(attributes, "activeURL") && DPIvar(attributes, "isInFavoritesOrPinnedContainer")))
+        if (attributes && !DPAttributesKnowOpenState(attributes))
             return @"can't tell which tabs have a page open";
         BOOL minus = button.image == DPMinus;
         if (DPMinusOn() && DPMinusController(content) && !minus) return @"open pinned tab has no minus button";
@@ -75,7 +76,7 @@ DP_PATCH(DPPinnedTabMinusButton) {
     .title = @"Minus Button on Open Pinned Tabs",
     .detail = @"Show a minus button instead on pinned tabs with a page open, in or out of a folder, as in Arc. It closes the page and keeps the tab pinned.",
     .symbol = @"minus.circle.fill",
-    .tint = @"systemPinkColor",
+    .tint = @"systemTealColor",
     .requires = @"pinnedTabCloseButton",
     .classes = DPClasses(DPDiaTabView, DPDiaTabContentView, DPDiaTabPageAttributes),
     .install = DPInstallPinnedTabMinusButton,

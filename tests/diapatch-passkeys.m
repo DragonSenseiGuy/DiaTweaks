@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #include <fcntl.h>
+#include <mach-o/loader.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -9,7 +11,9 @@ void DPForgetApp(NSString *app) {}
 BOOL DPRunsThisDiapatch(audit_token_t token) { return NO; }
 pid_t DPParentOf(pid_t pid) { return 0; }
 
+#import "Disclaim.m"
 #import "PasswordsLaunch.m"
+#import "PasswordsHandoff.m"
 #define send passkeysSend
 #import "Passkeys.m"
 #undef send
@@ -53,11 +57,9 @@ static void testApplicationsCopy(void) {
     NSString *clone = [copyFolder stringByAppendingPathComponent:@"Dia.app"];
     NSString *cloneExe = [clone stringByAppendingPathComponent:@"Contents/MacOS/Dia"];
 
-    // 1. Missing pristine returns nil and does not create clone or temp leftovers.
     NSCAssert(applicationsCopyIn(copyFolder, pristine) == nil, @"missing pristine must return nil");
     NSCAssert(![fm fileExistsAtPath:clone], @"clone must not exist when pristine is missing");
 
-    // 2. Initial clone succeeds, strips quarantine xattr, and leaves no temp bundles.
     writeBundle(pristine, @"v1-binary");
     const char *q = "0081;00000000;Test;";
     setxattr(pristine.fileSystemRepresentation, "com.apple.quarantine", q, strlen(q), 0, 0);
@@ -71,20 +73,17 @@ static void testApplicationsCopy(void) {
     NSCAssert(getxattr(clone.fileSystemRepresentation, "com.apple.quarantine", NULL, 0, 0, 0) < 0, @"quarantine stripped");
     assertNoTempBundles(copyFolder);
 
-    // 3. Failed refresh (pristine disappeared) does NOT destroy existing clone or leak temp bundles.
     [fm removeItemAtPath:pristine error:nil];
     NSCAssert(applicationsCopyIn(copyFolder, pristine) == nil, @"missing pristine returns nil");
     NSCAssert([[NSString stringWithContentsOfFile:cloneExe encoding:NSUTF8StringEncoding error:nil] isEqual:@"v1-binary"], @"existing clone preserved");
     assertNoTempBundles(copyFolder);
 
-    // 4. Atomic swap on pristine update replaces clone cleanly with no temp leftovers.
     writeBundle(pristine, @"v2-updated-binary");
     got = applicationsCopyIn(copyFolder, pristine);
     NSCAssert([got isEqualToString:clone], @"updated clone should succeed");
     NSCAssert([[NSString stringWithContentsOfFile:cloneExe encoding:NSUTF8StringEncoding error:nil] isEqual:@"v2-updated-binary"], @"clone has v2");
     assertNoTempBundles(copyFolder);
 
-    // 5. Concurrent multi-process clones serialize via flock with zero race failures or temp leaks.
     writeBundle(pristine, @"v3-concurrent-test-binary");
     pid_t children[6];
     const char *argv[] = { gSelfExe, "--child-copy", copyFolder.fileSystemRepresentation, pristine.fileSystemRepresentation, NULL };
@@ -99,7 +98,6 @@ static void testApplicationsCopy(void) {
     NSCAssert([[NSString stringWithContentsOfFile:cloneExe encoding:NSUTF8StringEncoding error:nil] isEqual:@"v3-concurrent-test-binary"], @"clone has v3");
     assertNoTempBundles(copyFolder);
 
-    // 6. Unwritable copyFolder fails cleanly without leaving temp bundles or crashing.
     NSString *roFolder = [root stringByAppendingPathComponent:@"readonly"];
     [fm createDirectoryAtPath:roFolder withIntermediateDirectories:YES attributes:nil error:nil];
     chmod(roFolder.fileSystemRepresentation, 0555);
@@ -122,19 +120,16 @@ static NSDictionary *decodeFramed(uint32_t header, const void *body, size_t body
 }
 
 static void testPasskeyMessageValidation(void) {
-    // 1. Zero length, huge 32-bit length (4 GiB), and > 1 MiB cap all rejected without large allocation.
     NSCAssert(decodeFramed(0, "", 0) == nil, @"zero-length header rejected");
     NSCAssert(decodeFramed(0xffffffffU, "{}", 2) == nil, @"4 GiB header rejected");
     NSCAssert(decodeFramed(kMaxMessageLength + 1, "{}", 2) == nil, @"over-1-MiB header rejected");
 
-    // 2. Truncated, malformed, and non-dictionary JSON all rejected.
     NSCAssert(decodeFramed(100, "{}", 2) == nil, @"truncated body rejected");
     NSCAssert(decodeFramed(3, "{no", 3) == nil, @"invalid JSON rejected");
     NSCAssert(decodeFramed(5, "[1,2]", 5) == nil, @"array JSON rejected");
     NSCAssert(decodeFramed(4, "null", 4) == nil, @"null JSON rejected");
     NSCAssert(decodeFramed(4, "\"hi\"", 4) == nil, @"string JSON rejected");
 
-    // 3. Valid framed dictionary (including exact 1 MiB boundary).
     const char *ok = "{\"kind\":\"get\",\"origin\":\"https://example.com\",\"options\":{}}";
     NSDictionary *parsed = decodeFramed((uint32_t)strlen(ok), ok, strlen(ok));
     NSCAssert(validRequest(parsed), @"valid framed request accepted");
@@ -145,7 +140,6 @@ static void testPasskeyMessageValidation(void) {
     NSDictionary *maxParsed = decodeFramed(kMaxMessageLength, maxMsg.bytes, maxMsg.length);
     NSCAssert([maxParsed[@"a"] isEqual:@1], @"exact 1 MiB message accepted");
 
-    // 4. validRequest rejects missing/wrong-type fields; runInHelper guards nil fields without throwing.
     NSCAssert(!validRequest(nil), @"nil request rejected");
     NSCAssert(!validRequest(@{}), @"empty dict rejected");
     NSCAssert(!validRequest(@{ @"kind" : @"get", @"origin" : @"https://example.com" }), @"missing options rejected");
@@ -159,6 +153,73 @@ static void testPasskeyMessageValidation(void) {
 
     NSDictionary *bad = runInHelper(0, nil, nil, nil, nil);
     NSCAssert([bad[@"error"][@"name"] isEqual:@"NotAllowedError"], @"runInHelper guards nil without crashing");
+}
+
+static NSData *helperMessage(NSUInteger length) {
+    NSMutableData *json = [NSMutableData dataWithLength:length];
+    memset(json.mutableBytes, 'a', length);
+    memcpy(json.mutableBytes, "{\"p\":\"", 6);
+    memcpy((char *)json.mutableBytes + length - 2, "\"}", 2);
+    return json;
+}
+
+static NSArray *readHelperStream(NSData *stream, NSUInteger reads) {
+    gFromHelper = fmemopen((void *)stream.bytes, stream.length, "r");
+    NSCAssert(gFromHelper != NULL, @"fmemopen failed");
+    NSMutableArray *replies = [NSMutableArray array];
+    for (NSUInteger i = 0; i < reads; i++) [replies addObject:readFromHelper() ?: NSNull.null];
+    fclose(gFromHelper);
+    gFromHelper = NULL;
+    return replies;
+}
+
+static void testHelperMessageFraming(void) {
+    NSMutableData *stream = [NSMutableData data];
+    for (NSNumber *length in @[ @40000, @16384, @16385, @8 ]) {
+        [stream appendData:helperMessage(length.unsignedIntegerValue)];
+        [stream appendBytes:"" length:1];
+    }
+    [stream appendBytes:"{\"id\":3" length:7];
+    NSArray *replies = readHelperStream(stream, 6);
+    NSArray *lengths = @[ @(40000 - 8), @(16384 - 8), @(16385 - 8), @0 ];
+    for (NSUInteger i = 0; i < lengths.count; i++)
+        NSCAssert([replies[i] isKindOfClass:NSDictionary.class] && [replies[i][@"p"] length] == [lengths[i] unsignedIntegerValue],
+                  @"NUL-framed message %lu survives 16 KB chunk boundaries", (unsigned long)i);
+    NSCAssert(replies[4] == NSNull.null && replies[5] == NSNull.null, @"EOF mid-message yields nil, then nil again");
+
+    NSMutableData *atCap = [helperMessage(kMaxHelperMessageLength) mutableCopy];
+    [atCap appendBytes:"" length:1];
+    NSCAssert([readHelperStream(atCap, 1).firstObject isKindOfClass:NSDictionary.class], @"a message of exactly the cap is read");
+    NSMutableData *overCap = [helperMessage(kMaxHelperMessageLength + 1) mutableCopy];
+    [overCap appendBytes:"" length:1];
+    NSCAssert(readHelperStream(overCap, 1).firstObject == NSNull.null, @"a message one byte over the cap is rejected");
+}
+
+static void testSpawnEnvironmentOverrides(void) {
+    setenv("CFFIXED_USER_HOME", "/stale", 1);
+    setenv("DIAPATCH_PASSWORDS_HANDOFF", "/stale.sock", 1);
+    setenv("DIAPATCH_PASSWORDS_HANDOFF_EXTRA", "kept", 1);
+    int out[2];
+    NSCAssert(pipe(out) == 0, @"pipe failed");
+    posix_spawn_file_actions_t files;
+    posix_spawn_file_actions_init(&files);
+    posix_spawn_file_actions_adddup2(&files, out[1], 1);
+    const char *argv[] = { "/usr/bin/env", NULL };
+    pid_t pid = DPSpawnDisclaimed(argv, @[ @"CFFIXED_USER_HOME=/fresh", @"DIAPATCH_PASSWORDS_HANDOFF=/fresh.sock" ], &files);
+    posix_spawn_file_actions_destroy(&files);
+    close(out[1]);
+    NSCAssert(pid > 0, @"DPSpawnDisclaimed starts the child");
+    NSData *printed = [[NSFileHandle alloc] initWithFileDescriptor:out[0] closeOnDealloc:YES].readDataToEndOfFile;
+    waitpid(pid, NULL, 0);
+    NSArray *lines = [[[NSString alloc] initWithData:printed encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"];
+    NSArray *fixed = [lines filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF BEGINSWITH 'CFFIXED_USER_HOME='"]];
+    NSArray *handoff = [lines filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF BEGINSWITH 'DIAPATCH_PASSWORDS_HANDOFF='"]];
+    NSCAssert([fixed isEqual:@[ @"CFFIXED_USER_HOME=/fresh" ]], @"override replaces the inherited value: %@", fixed);
+    NSCAssert([handoff isEqual:@[ @"DIAPATCH_PASSWORDS_HANDOFF=/fresh.sock" ]], @"handoff override replaces the inherited value: %@", handoff);
+    NSCAssert([lines containsObject:@"DIAPATCH_PASSWORDS_HANDOFF_EXTRA=kept"], @"a longer name sharing the prefix is kept");
+    unsetenv("CFFIXED_USER_HOME");
+    unsetenv("DIAPATCH_PASSWORDS_HANDOFF");
+    unsetenv("DIAPATCH_PASSWORDS_HANDOFF_EXTRA");
 }
 
 static NSDictionary *runHostChild(NSString *home, NSData *stdinBytes, BOOL closeStdinEarly, int *exitCode, BOOL *leakedFDs) {
@@ -213,32 +274,27 @@ static void testPasskeyHostErrorPathsAndFDCleanup(void) {
     NSString *root = makeTempDir();
     NSData *validReq = frameJSON(@{ @"kind" : @"get", @"origin" : @"https://example.com", @"options" : @{} });
 
-    // 1. Oversized header exits cleanly with code 1 and zero leaked fds.
     uint32_t huge = 0xffffffffU;
     int code = 0;
     BOOL leaked = YES;
     NSDictionary *reply = runHostChild(root, [NSData dataWithBytes:&huge length:4], YES, &code, &leaked);
     NSCAssert(code == 1 && !leaked && reply == nil, @"oversized header must fail cleanly (code=%d leaked=%d)", code, leaked);
 
-    // 2. Request missing options field exits cleanly with code 1 and zero leaked fds.
     reply = runHostChild(root, frameJSON(@{ @"kind" : @"get", @"origin" : @"https://example.com" }), YES, &code, &leaked);
     NSCAssert(code == 1 && !leaked && reply == nil, @"missing options must fail cleanly (code=%d leaked=%d)", code, leaked);
 
-    // 3. Lock open() failure (home is a regular file) returns error JSON with zero leaked fds.
     NSString *fileHome = [root stringByAppendingPathComponent:@"not-a-dir"];
     [@"x" writeToFile:fileHome atomically:YES encoding:NSUTF8StringEncoding error:nil];
     reply = runHostChild(fileHome, validReq, NO, &code, &leaked);
     NSCAssert(code == 1 && !leaked && [reply[@"error"][@"name"] isEqual:@"NotAllowedError"],
               @"open() failure must return error JSON without fd leak (code=%d leaked=%d reply=%@)", code, leaked, reply);
 
-    // 4. launchHelper() failure after pipe() succeeds (pristine Dia missing) cleans up all 4 pipe fds + lock.
     NSString *emptyHome = [root stringByAppendingPathComponent:@"empty-home"];
     [fm createDirectoryAtPath:emptyHome withIntermediateDirectories:YES attributes:nil error:nil];
     reply = runHostChild(emptyHome, validReq, NO, &code, &leaked);
     NSCAssert(code == 1 && !leaked && [reply[@"error"][@"name"] isEqual:@"NotAllowedError"],
               @"launchHelper failure must close all pipes and lock (code=%d leaked=%d reply=%@)", code, leaked, reply);
 
-    // 5. Lock held by another fd + EOF cancellation closes lock cleanly with zero leaked fds.
     int held = openPasskeyLock(emptyHome);
     NSCAssert(held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0, @"parent lock failed");
     reply = runHostChild(emptyHome, validReq, YES, &code, &leaked);
@@ -249,6 +305,239 @@ static void testPasskeyHostErrorPathsAndFDCleanup(void) {
     [fm removeItemAtPath:root error:nil];
 }
 
+static void writeInfoPlist(NSString *app, NSString *shortVersion, NSString *build) {
+    NSString *path = [app stringByAppendingPathComponent:@"Contents/Info.plist"];
+    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    NSDictionary *info = @{
+        @"CFBundleIdentifier" : @"company.thebrowser.dia",
+        @"CFBundleExecutable" : @"Dia",
+        @"CFBundlePackageType" : @"APPL",
+        @"CFBundleShortVersionString" : shortVersion,
+        @"CFBundleVersion" : build,
+    };
+    NSCAssert([info writeToFile:path atomically:YES], @"writeInfoPlist failed");
+}
+
+static NSData *makeMachOWithUUID(uint8_t tag) {
+    struct mach_header_64 hdr = {
+        .magic = MH_MAGIC_64,
+        .cputype = CPU_TYPE_ARM64,
+        .filetype = MH_EXECUTE,
+        .ncmds = 1,
+        .sizeofcmds = sizeof(struct uuid_command),
+    };
+    struct uuid_command uuid = { .cmd = LC_UUID, .cmdsize = sizeof(struct uuid_command) };
+    memset(uuid.uuid, tag, sizeof uuid.uuid);
+    NSMutableData *data = [NSMutableData dataWithLength:sizeof hdr + sizeof uuid];
+    memcpy(data.mutableBytes, &hdr, sizeof hdr);
+    memcpy((uint8_t *)data.mutableBytes + sizeof hdr, &uuid, sizeof uuid);
+    return data;
+}
+
+static void setExactMtime(NSString *path, time_t sec, long nsec) {
+    struct timespec ts[2] = { { sec, nsec }, { sec, nsec } };
+    NSCAssert(utimensat(AT_FDCWD, path.fileSystemRepresentation, ts, 0) == 0, @"utimensat failed");
+}
+
+static int runTool(NSArray<NSString *> *argv) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:argv[0]];
+    task.arguments = [argv subarrayWithRange:NSMakeRange(1, argv.count - 1)];
+    task.standardInput = task.standardOutput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![task launchAndReturnError:NULL]) return -1;
+    [task waitUntilExit];
+    return task.terminationStatus;
+}
+
+static void testHeadlessApp(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *root = makeTempDir();
+    NSString *app = [root stringByAppendingPathComponent:@"copy/Dia.app"];
+    NSString *exe = [app stringByAppendingPathComponent:@"Contents/MacOS/Dia"];
+    NSString *frameworks = [app stringByAppendingPathComponent:@"Contents/Frameworks"];
+    NSString *resources = [app stringByAppendingPathComponent:@"Contents/Resources"];
+    writeBundle(app, @"genuine-binary");
+    writeInfoPlist(app, @"1.59.0", @"91402");
+    [fm createDirectoryAtPath:frameworks withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:resources withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSDictionary *original = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Contents/Info.plist"]];
+    NSCAssert(original[@"LSUIElement"] == nil, @"fixture must not already be a UIElement");
+
+    NSString *wrapper = headlessApp(app);
+    NSCAssert([wrapper isEqualToString:[root stringByAppendingPathComponent:@"copy/Headless.app"]], @"wrapper sits beside the app, got %@", wrapper);
+    NSDictionary *headless = [NSDictionary dictionaryWithContentsOfFile:[wrapper stringByAppendingPathComponent:@"Contents/Info.plist"]];
+    NSCAssert([headless[@"LSUIElement"] boolValue], @"wrapper Info.plist sets LSUIElement");
+    NSCAssert([headless[@"CFBundleIdentifier"] isEqual:@"company.thebrowser.dia"], @"wrapper keeps the bundle ID 1Password matches");
+    NSCAssert([headless[@"CFBundleVersion"] isEqual:@"91402"], @"wrapper keeps the build Dia reads");
+
+    NSString *link = [wrapper stringByAppendingPathComponent:@"Contents/MacOS/Dia"];
+    NSString *target = [fm destinationOfSymbolicLinkAtPath:link error:nil];
+    NSCAssert([target hasPrefix:@"../"], @"executable link is relative so the folder can move, got %@", target);
+    NSCAssert([[link stringByResolvingSymlinksInPath] isEqual:[exe stringByResolvingSymlinksInPath]], @"executable link resolves to the genuine binary");
+    NSCAssert([[NSString stringWithContentsOfFile:link encoding:NSUTF8StringEncoding error:nil] isEqual:@"genuine-binary"], @"executable link reads through to the genuine binary");
+    NSCAssert([[frameworks stringByResolvingSymlinksInPath] isEqual:[[wrapper stringByAppendingPathComponent:@"Contents/Frameworks"] stringByResolvingSymlinksInPath]],
+              @"Frameworks link resolves to the app's frameworks");
+    NSCAssert([[resources stringByResolvingSymlinksInPath] isEqual:[[wrapper stringByAppendingPathComponent:@"Contents/Resources"] stringByResolvingSymlinksInPath]],
+              @"Resources link resolves to the app's resources");
+
+    NSCAssert([headlessApp(app) isEqualToString:wrapper], @"second call returns the same wrapper");
+    writeInfoPlist(app, @"1.60.0", @"92000");
+    NSCAssert([headlessApp(app) isEqualToString:wrapper], @"wrapper survives an app update");
+    headless = [NSDictionary dictionaryWithContentsOfFile:[wrapper stringByAppendingPathComponent:@"Contents/Info.plist"]];
+    NSCAssert([headless[@"CFBundleVersion"] isEqual:@"92000"] && [headless[@"LSUIElement"] boolValue], @"wrapper follows the app's new Info.plist");
+
+    NSString *bare = [root stringByAppendingPathComponent:@"bare/Dia.app"];
+    writeBundle(bare, @"bare-binary");
+    NSCAssert(headlessApp(bare) == nil, @"missing Info.plist returns nil");
+    NSCAssert(![fm fileExistsAtPath:[root stringByAppendingPathComponent:@"bare/Headless.app"]], @"no wrapper is left behind");
+
+    NSString *readonly = [root stringByAppendingPathComponent:@"readonly"];
+    [fm createDirectoryAtPath:readonly withIntermediateDirectories:YES attributes:nil error:nil];
+    chmod(readonly.fileSystemRepresentation, 0555);
+    NSCAssert(headlessApp([readonly stringByAppendingPathComponent:@"Dia.app"]) == nil, @"unwritable folder returns nil");
+    chmod(readonly.fileSystemRepresentation, 0755);
+
+    NSString *raceWrapper = [root stringByAppendingPathComponent:@"copy/Headless.app"];
+    NSString *raceLink = [raceWrapper stringByAppendingPathComponent:@"Contents/MacOS/Dia"];
+    enum { kWorkers = 8, kRounds = 10 };
+    const char *raceArgv[] = { gSelfExe, "--child-headless", app.fileSystemRepresentation, NULL };
+    for (int round = 0; round < kRounds; round++) {
+        if (round % 2 == 0) [fm removeItemAtPath:raceWrapper error:nil];
+        else writeInfoPlist(app, round % 4 == 1 ? @"1.60.0" : @"1.59.0", round % 4 == 1 ? @"92000" : @"91402");
+        pid_t children[kWorkers];
+        for (int i = 0; i < kWorkers; i++)
+            NSCAssert(posix_spawn(&children[i], gSelfExe, NULL, NULL, (char *const *)raceArgv, environ) == 0, @"posix_spawn failed");
+        int statuses[kWorkers] = { 0 }, reaped = 0, visible = 0, vanished = 0;
+        while (reaped < kWorkers) {
+            struct stat info;
+            if (stat(raceLink.fileSystemRepresentation, &info) == 0) visible = 1;
+            else if (visible && errno == ENOENT) vanished++;
+            for (int i = 0; i < kWorkers; i++) {
+                if (children[i] > 0 && waitpid(children[i], &statuses[i], WNOHANG) == children[i]) {
+                    children[i] = 0;
+                    reaped++;
+                }
+            }
+        }
+        for (int i = 0; i < kWorkers; i++)
+            NSCAssert(WIFEXITED(statuses[i]) && WEXITSTATUS(statuses[i]) == 0, @"concurrent headlessApp worker %d failed (status %d)", i, statuses[i]);
+        NSCAssert(vanished == 0, @"the executable link went missing %d times while other launches were spawning", vanished);
+    }
+
+    [fm removeItemAtPath:root error:nil];
+}
+
+static void testApplicationsCopyUpgradeInvalidation(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *root = makeTempDir();
+    NSString *pristine = [root stringByAppendingPathComponent:@"pristine/Dia.app"];
+    NSString *copyFolder = [root stringByAppendingPathComponent:@"copy"];
+    NSString *clone = [copyFolder stringByAppendingPathComponent:@"Dia.app"];
+    NSString *pristineExe = [pristine stringByAppendingPathComponent:@"Contents/MacOS/Dia"];
+    NSString *cloneExe = [clone stringByAppendingPathComponent:@"Contents/MacOS/Dia"];
+
+    // Hotfix build update: SAME executable size + SAME exact mtime + SAME short version, DIFFERENT CFBundleVersion.
+    [fm createDirectoryAtPath:pristineExe.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    NSCAssert([makeMachOWithUUID(0x11) writeToFile:pristineExe atomically:YES], @"write uuid 0x11");
+    setExactMtime(pristineExe, 1700000000, 123456000);
+    writeInfoPlist(pristine, @"1.58.0", @"91177");
+    NSString *orphan = [copyFolder stringByAppendingPathComponent:@"Dia.app.999999"];
+    writeBundle(orphan, @"orphan");
+    NSCAssert([applicationsCopyIn(copyFolder, pristine) isEqualToString:clone], @"initial clone with Info.plist");
+    assertNoTempBundles(copyFolder);
+
+    writeInfoPlist(pristine, @"1.58.0", @"91178");
+    NSCAssert([applicationsCopyIn(copyFolder, pristine) isEqualToString:clone], @"hotfix build refreshes clone");
+    NSDictionary *cloneInfo = [NSDictionary dictionaryWithContentsOfFile:[clone stringByAppendingPathComponent:@"Contents/Info.plist"]];
+    NSCAssert([cloneInfo[@"CFBundleVersion"] isEqual:@"91178"], @"clone updated to hotfix build 91178, got %@", cloneInfo[@"CFBundleVersion"]);
+
+    writeInfoPlist(pristine, @"1.59.0", @"91178");
+    NSCAssert([applicationsCopyIn(copyFolder, pristine) isEqualToString:clone], @"short version change refreshes clone");
+    cloneInfo = [NSDictionary dictionaryWithContentsOfFile:[clone stringByAppendingPathComponent:@"Contents/Info.plist"]];
+    NSCAssert([cloneInfo[@"CFBundleShortVersionString"] isEqual:@"1.59.0"], @"clone updated to 1.59.0");
+
+    NSCAssert([makeMachOWithUUID(0x22) writeToFile:pristineExe atomically:YES], @"write uuid 0x22");
+    setExactMtime(pristineExe, 1700000000, 123456000);
+    NSCAssert([applicationsCopyIn(copyFolder, pristine) isEqualToString:clone], @"LC_UUID change refreshes clone");
+    NSCAssert([machOUUID(cloneExe) isEqualToData:machOUUID(pristineExe)], @"clone LC_UUID matches updated pristine");
+
+    NSString *src = [root stringByAppendingPathComponent:@"stub.c"];
+    NSCAssert([@"int main(void){return 0;}\n" writeToFile:src atomically:YES encoding:NSUTF8StringEncoding error:nil], @"write stub.c");
+    NSCAssert(runTool(@[ @"/usr/bin/clang", @"-arch", @"arm64", src, @"-o", pristineExe ]) == 0, @"compile arm64 stub");
+    writeInfoPlist(pristine, @"1.59.0", @"91402");
+    NSCAssert(runTool(@[ @"/usr/bin/codesign", @"--force", @"--sign", @"-", pristine ]) == 0, @"sign pristine stub");
+    NSCAssert([applicationsCopyIn(copyFolder, pristine) isEqualToString:clone], @"clone signed bundle");
+    NSData *origHash = codeHashOnDisk(pristine);
+    NSCAssert(origHash != nil && [origHash isEqualToData:codeHashOnDisk(clone)], @"signed clone matches pristine cdhash");
+
+    // Corrupt clone's signature by removing CodeResources; applicationsCopyIn must repair it.
+    NSString *cloneRes = [clone stringByAppendingPathComponent:@"Contents/_CodeSignature/CodeResources"];
+    [fm removeItemAtPath:cloneRes error:nil];
+    struct stat st;
+    NSCAssert(!copyMatches(pristine, clone, &st), @"missing CodeResources invalidates clone");
+    NSCAssert([applicationsCopyIn(copyFolder, pristine) isEqualToString:clone], @"repairs damaged signed clone");
+    NSCAssert([fm fileExistsAtPath:cloneRes] && [origHash isEqualToData:codeHashOnDisk(clone)], @"repaired signed clone is valid");
+
+    [fm removeItemAtPath:clone error:nil];
+    NSCAssert([fm createSymbolicLinkAtPath:clone withDestinationPath:@"/nonexistent/broken" error:nil], @"create broken symlink");
+    NSCAssert([applicationsCopyIn(copyFolder, pristine) isEqualToString:clone], @"replaces broken symlink with fresh clone");
+    NSCAssert([origHash isEqualToData:codeHashOnDisk(clone)], @"clone valid after broken symlink replacement");
+
+    [fm removeItemAtPath:root error:nil];
+}
+
+static void testPasswordsHandoffWithClosedStdin(void) {
+    NSString *root = makeTempDir();
+    NSString *sock = [root stringByAppendingPathComponent:@"handoff.sock"];
+    int listener = listenAt(sock);
+    NSCAssert(listener >= 0, @"listenAt failed");
+
+    int helperIn[2], helperOut[2];
+    NSCAssert(pipe(helperIn) == 0 && pipe(helperOut) == 0, @"pipes failed");
+    const char *msg = "hello-from-stdin\n";
+    NSCAssert(write(helperIn[1], msg, strlen(msg)) == (ssize_t)strlen(msg), @"write helperIn failed");
+    close(helperIn[1]);
+
+    // Spawn child with fd 0 CLOSED so socket() inside DPRunPasswordsHandoff gets fd 0.
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addclose(&actions, STDIN_FILENO);
+    const char *argv[] = { gSelfExe, "--child-handoff", sock.fileSystemRepresentation, NULL };
+    pid_t pid = 0;
+    NSCAssert(posix_spawn(&pid, gSelfExe, &actions, NULL, (char *const *)argv, environ) == 0, @"posix_spawn handoff child failed");
+    posix_spawn_file_actions_destroy(&actions);
+
+    int client = accept(listener, NULL, NULL);
+    close(listener);
+    NSCAssert(client >= 0, @"accept handoff child failed");
+
+    NSDictionary *launch = @{ @"helper" : @"/bin/cat", @"arguments" : @[], @"environment" : @[] };
+    NSData *payload = [NSJSONSerialization dataWithJSONObject:launch options:0 error:nil];
+    uint32_t length = (uint32_t)payload.length;
+    int fds[3] = { helperIn[0], helperOut[1], STDERR_FILENO };
+    char control[CMSG_SPACE(sizeof fds)] = { 0 };
+    struct iovec iov = { &length, sizeof length };
+    struct msghdr hdr = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof control };
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&hdr);
+    *cmsg = (struct cmsghdr){ .cmsg_len = CMSG_LEN(sizeof fds), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS };
+    memcpy(CMSG_DATA(cmsg), fds, sizeof fds);
+    NSCAssert(sendmsg(client, &hdr, 0) == sizeof length, @"sendmsg failed");
+    NSCAssert(write(client, payload.bytes, payload.length) == (ssize_t)payload.length, @"write payload failed");
+    close(client);
+    close(helperIn[0]);
+    close(helperOut[1]);
+
+    char buf[64] = { 0 };
+    ssize_t got = read(helperOut[0], buf, sizeof buf - 1);
+    close(helperOut[0]);
+    int status = 0;
+    NSCAssert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, @"handoff cat exited %d", status);
+    NSCAssert(got == (ssize_t)strlen(msg) && !strcmp(buf, msg), @"helper received intact stdin even when fd 0 started closed (got '%s')", buf);
+
+    [NSFileManager.defaultManager removeItemAtPath:root error:nil];
+}
+
 int main(int argc, char *argv[]) {
     @autoreleasepool {
         gSelfExe = argv[0];
@@ -257,6 +546,23 @@ int main(int argc, char *argv[]) {
             NSString *clone = [copyFolder stringByAppendingPathComponent:@"Dia.app"];
             return [applicationsCopyIn(copyFolder, pristine) isEqualToString:clone] ? 0 : 1;
         }
+        if (argc == 3 && !strcmp(argv[1], "--child-headless")) {
+            NSString *app = @(argv[2]);
+            NSString *link = [[app.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Headless.app"] stringByAppendingPathComponent:@"Contents/MacOS/Dia"];
+            if (!headlessApp(app)) return 1;
+            struct timeval start, now;
+            gettimeofday(&start, NULL);
+            do {
+                struct stat info;
+                if (stat(link.fileSystemRepresentation, &info) != 0) return 2;
+                gettimeofday(&now, NULL);
+            } while ((now.tv_sec - start.tv_sec) * 1000000 + (now.tv_usec - start.tv_usec) < 50000);
+            return 0;
+        }
+        if (argc == 3 && !strcmp(argv[1], "--child-handoff")) {
+            setenv(DPHandoffVariable, argv[2], 1);
+            return DPRunPasswordsHandoff();
+        }
         if (argc == 3 && !strcmp(argv[1], "--child-host")) {
             int before = countOpenFDs();
             int rc = DPRunPasskeyHost(@(argv[2]));
@@ -264,7 +570,12 @@ int main(int argc, char *argv[]) {
             return after != before ? 99 : rc;
         }
         testApplicationsCopy();
+        testHeadlessApp();
+        testApplicationsCopyUpgradeInvalidation();
+        testPasswordsHandoffWithClosedStdin();
         testPasskeyMessageValidation();
+        testHelperMessageFraming();
+        testSpawnEnvironmentOverrides();
         testPasskeyHostErrorPathsAndFDCleanup();
         puts("all diapatch passkeys hardening checks passed");
     }

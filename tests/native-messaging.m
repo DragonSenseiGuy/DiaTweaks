@@ -1,5 +1,6 @@
 #import "StdPatch/StdPatch.h"
 #import "Updates/Updates.h"
+#include <spawn.h>
 #include <sys/stat.h>
 
 static NSString *gAppSupportRoot;
@@ -105,7 +106,6 @@ static void installFakeRelay(void) {
 }
 
 static void testHostFolderFallback(void) {
-    // 1. Chrome absent and creatable (macOS 14-26 without Chrome): creates and uses Chrome folder.
     gAppSupportRoot = makeTempDir();
     NSError *err = nil;
     NSString *chrome = DPAppSupport(@"Google/Chrome/NativeMessagingHosts");
@@ -115,7 +115,7 @@ static void testHostFolderFallback(void) {
     NSCAssert([[DPHostFolder(NO, nil) stringByStandardizingPath] isEqualToString:chrome.stringByStandardizingPath], @"read-only lookup sees chrome");
     unlockAndRemove(gAppSupportRoot);
 
-    // 2. Chrome absent and creating Google/Chrome returns EPERM (macOS 27.3 App-Data TCC via uchg).
+    // Chrome absent and creating Google/Chrome returns EPERM (macOS 27.3 App-Data TCC via uchg).
     gAppSupportRoot = makeTempDir();
     chrome = DPAppSupport(@"Google/Chrome/NativeMessagingHosts");
     dia = DPAppSupport(@"Dia/User Data/NativeMessagingHosts");
@@ -128,7 +128,6 @@ static void testHostFolderFallback(void) {
     NSCAssert([DPHostFolder(NO, nil) isEqualToString:dia], @"read-only lookup must match fallback Dia/User Data");
     unlockAndRemove(gAppSupportRoot);
 
-    // 3. Google/Chrome exists and is read-only (0555), NativeMessagingHosts missing -> falls back to Dia/User Data.
     gAppSupportRoot = makeTempDir();
     chrome = DPAppSupport(@"Google/Chrome/NativeMessagingHosts");
     dia = DPAppSupport(@"Dia/User Data/NativeMessagingHosts");
@@ -140,7 +139,6 @@ static void testHostFolderFallback(void) {
     NSCAssert([got isEqualToString:dia] && !err, @"missing NativeMessagingHosts under read-only Chrome must fall back, got %@", got);
     unlockAndRemove(gAppSupportRoot);
 
-    // 4. Google/Chrome exists and is untraversable (0000) -> stat fails, falls back to Dia/User Data.
     gAppSupportRoot = makeTempDir();
     dia = DPAppSupport(@"Dia/User Data/NativeMessagingHosts");
     chromeParent = DPAppSupport(@"Google/Chrome");
@@ -151,7 +149,6 @@ static void testHostFolderFallback(void) {
     NSCAssert([got isEqualToString:dia] && !err, @"untraversable Chrome dir must fall back, got %@", got);
     unlockAndRemove(gAppSupportRoot);
 
-    // 5. #384: Google/Chrome/NativeMessagingHosts ALREADY exists and is read-only (0555) -> stays on chrome so write surfaces repair command.
     gAppSupportRoot = makeTempDir();
     chrome = DPAppSupport(@"Google/Chrome/NativeMessagingHosts");
     [NSFileManager.defaultManager createDirectoryAtPath:chrome withIntermediateDirectories:YES attributes:nil error:nil];
@@ -166,7 +163,6 @@ static void testHostFolderFallback(void) {
     NSCAssert([msg containsString:@"sudo chown -R \"$(whoami)\""], @"#384 repair command expected, got: %@", msg);
     unlockAndRemove(gAppSupportRoot);
 
-    // 6. Corrupted file at Google/Chrome/NativeMessagingHosts -> falls back to Dia/User Data.
     gAppSupportRoot = makeTempDir();
     chrome = DPAppSupport(@"Google/Chrome/NativeMessagingHosts");
     dia = DPAppSupport(@"Dia/User Data/NativeMessagingHosts");
@@ -177,7 +173,6 @@ static void testHostFolderFallback(void) {
     NSCAssert([got isEqualToString:dia] && !err, @"regular file at Chrome host dir must fall back, got %@", got);
     unlockAndRemove(gAppSupportRoot);
 
-    // 7. Both Chrome and Dia unwritable -> returns nil with error.
     gAppSupportRoot = makeTempDir();
     google = DPAppSupport(@"Google");
     NSString *diaParent = DPAppSupport(@"Dia");
@@ -203,13 +198,11 @@ static void testPasskeysChromelessAndTransition(void) {
     [NSFileManager.defaultManager createDirectoryAtPath:google withIntermediateDirectories:YES attributes:nil error:nil];
     NSCAssert(chflags(google.fileSystemRepresentation, UF_IMMUTABLE) == 0, @"uchg google");
 
-    // Off-tweak invariant: install while off creates nothing.
     DPPasskeys.on = NO;
     DPPasskeys.install();
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:diaHost], @"off passkeys must not write manifest");
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:DPAppSupport(@"Dia/User Data")], @"off passkeys must not create Dia dir");
 
-    // Enable passkeys while Google/Chrome fails with EPERM.
     DPPasskeys.on = YES;
     DPPasskeys.apply(&DPPasskeys);
     NSString *problem = DPPasskeys.ready(&DPPasskeys);
@@ -218,20 +211,17 @@ static void testPasskeysChromelessAndTransition(void) {
     NSCAssert([manifest[@"name"] isEqual:@"com.diapatches.passkeys"], @"manifest written to Dia/User Data");
     NSCAssert([manifest[@"path"] isEqual:DPAppSupport(@"DiaPatches/bin/diapatch")], @"manifest points to diapatch");
 
-    // Later Chrome gets installed: re-applying migrates manifest to Chrome and removes stale Dia copy.
     NSCAssert(chflags(google.fileSystemRepresentation, 0) == 0, @"nouchg google");
     DPPasskeys.apply(&DPPasskeys);
     NSCAssert(DPPasskeys.ready(&DPPasskeys) == nil, @"passkeys valid after Chrome installed");
     NSCAssert([NSFileManager.defaultManager fileExistsAtPath:chromeHost], @"manifest now in Chrome folder");
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:diaHost], @"stale Dia manifest removed");
 
-    // Turning off removes Chrome manifest and extension folder.
     DPPasskeys.on = NO;
     DPPasskeys.install();
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:chromeHost], @"off passkeys removes Chrome manifest");
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:DPAppSupport(@"DiaPatches/passkeys-extension")], @"off passkeys removes extension");
 
-    // Turning off after Chrome-less enable also cleans up Dia manifest.
     [NSFileManager.defaultManager removeItemAtPath:DPAppSupport(@"Google/Chrome") error:nil];
     NSCAssert(chflags(google.fileSystemRepresentation, UF_IMMUTABLE) == 0, @"uchg google again");
     DPPasskeys.on = YES;
@@ -241,7 +231,6 @@ static void testPasskeysChromelessAndTransition(void) {
     DPPasskeys.install();
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:diaHost], @"off passkeys removes Dia manifest");
 
-    // #384: existing read-only Chrome NativeMessagingHosts still reports sudo chown repair.
     NSCAssert(chflags(google.fileSystemRepresentation, 0) == 0, @"nouchg google");
     NSString *chromeDir = chromeHost.stringByDeletingLastPathComponent;
     [NSFileManager.defaultManager createDirectoryAtPath:chromeDir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -251,6 +240,145 @@ static void testPasskeysChromelessAndTransition(void) {
     problem = DPPasskeys.ready(&DPPasskeys);
     NSCAssert(problem && [problem containsString:@"sudo chown -R \"$(whoami)\""], @"#384 passkeys repair expected, got: %@", problem);
 
+    unlockAndRemove(gAppSupportRoot);
+}
+
+static NSMutableDictionary<NSString *, void (^)(NSNotification *)> *gDistributedObservers;
+static int gHelperAlerts;
+
+@implementation NSDistributedNotificationCenter (DPPasskeysTest)
+- (id)dp_captureObserverForName:(NSNotificationName)name object:(id)object queue:(NSOperationQueue *)queue usingBlock:(void (^)(NSNotification *))block {
+    gDistributedObservers[name] = [block copy];
+    return [NSObject new];
+}
+@end
+
+@implementation NSAlert (DPPasskeysTest)
+- (NSModalResponse)dp_countRunModal {
+    gHelperAlerts++;
+    return NSAlertSecondButtonReturn;
+}
+@end
+
+// Apple's own binaries may only launch from where they're installed, so the stand-in processes are copies of this test.
+static pid_t spawnCopyWithArg(NSString *path, const char *arg, BOOL blockTerm) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm removeItemAtPath:path error:nil];
+    NSCAssert([fm copyItemAtPath:NSBundle.mainBundle.executablePath toPath:path error:nil], @"copy test to %@", path);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    if (blockTerm) {
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGTERM);
+        posix_spawnattr_setsigmask(&attr, &mask);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    }
+    pid_t pid = 0;
+    const char *argv[] = { path.fileSystemRepresentation, arg, NULL };
+    int rc = posix_spawn(&pid, argv[0], NULL, &attr, (char *const *)argv, NULL);
+    posix_spawnattr_destroy(&attr);
+    NSCAssert(rc == 0, @"spawn %@", path);
+    return pid;
+}
+
+static pid_t spawnIdleCopy(NSString *path) { return spawnCopyWithArg(path, "--idle", NO); }
+
+static void testPasskeysTrustOnlyTheirHelper(void) {
+    gAppSupportRoot = makeTempDir();
+    installFakeRelay();
+    gLoadedExtensions = [NSMutableArray array];
+    gDroppedExtensions = [NSMutableArray array];
+    [NSApplication sharedApplication];
+    Method add = class_getInstanceMethod(NSDistributedNotificationCenter.class, @selector(addObserverForName:object:queue:usingBlock:));
+    Method capture = class_getInstanceMethod(NSDistributedNotificationCenter.class, @selector(dp_captureObserverForName:object:queue:usingBlock:));
+    Method runModal = class_getInstanceMethod(NSAlert.class, @selector(runModal)), count = class_getInstanceMethod(NSAlert.class, @selector(dp_countRunModal));
+    method_exchangeImplementations(add, capture);
+    method_exchangeImplementations(runModal, count);
+    gDistributedObservers = [NSMutableDictionary dictionary];
+    gHelperAlerts = 0;
+
+    DPPasskeys.on = YES;
+    DPPasskeys.install();
+    void (^show)(NSNotification *) = gDistributedObservers[@"com.diapatches.passkeys.show"];
+    void (^signIn)(NSNotification *) = gDistributedObservers[@"com.diapatches.passkeys.signIn"];
+    NSCAssert(show && signIn, @"passkeys listens for its helper");
+
+    pid_t helper = spawnIdleCopy(DPAppSupport(@"DiaPatches/pristine/Dia.app/Contents/MacOS/Dia"));
+    pid_t stranger = spawnIdleCopy(DPAppSupport(@"Elsewhere/Dia.app/Contents/MacOS/Dia"));
+    pid_t lookalike = spawnIdleCopy(DPAppSupport(@"DiaPatches/pristine/Dia.app.evil/Contents/MacOS/Dia"));
+    NSArray *spoofed = @[ @(stranger).stringValue, @(lookalike).stringValue, @(getpid()).stringValue, @"0", @"-1", @"not a pid", @(1) ];
+    for (id object in spoofed) {
+        signIn([NSNotification notificationWithName:@"com.diapatches.passkeys.signIn" object:object]);
+        show([NSNotification notificationWithName:@"com.diapatches.passkeys.show" object:object]);
+    }
+    NSCAssert(gHelperAlerts == 0, @"a notification naming any process but the passkey helper shows no prompt, got %d", gHelperAlerts);
+    signIn([NSNotification notificationWithName:@"com.diapatches.passkeys.signIn" object:@(helper).stringValue]);
+    NSCAssert(gHelperAlerts == 1, @"the passkey helper still gets its sign-in prompt");
+    DPPasskeys.on = NO;
+    signIn([NSNotification notificationWithName:@"com.diapatches.passkeys.signIn" object:@(helper).stringValue]);
+    NSCAssert(gHelperAlerts == 1, @"passkeys off ignores even its helper");
+    DPPasskeys.install();
+
+    for (NSNumber *pid in @[ @(helper), @(stranger), @(lookalike) ]) {
+        kill(pid.intValue, SIGKILL);
+        waitpid(pid.intValue, NULL, 0);
+    }
+    method_exchangeImplementations(add, capture);
+    method_exchangeImplementations(runModal, count);
+    unlockAndRemove(gAppSupportRoot);
+}
+
+static void testICloudPasswordsStopsOnlyStagedDia(void) {
+    const char *pristine = "/Users/x/Library/Application Support/DiaPatches/pristine/Dia.app/Contents/MacOS/Dia";
+    NSCAssert(DPIsStagedDia(pristine, pristine), @"the pristine Dia is the one to stop");
+    NSCAssert(DPIsStagedDia("/Applications/.DiaTweaks/Dia.app/Contents/MacOS/Dia", pristine), @"a staged Dia is stopped");
+    NSCAssert(!DPIsStagedDia("/Applications/.DiaTweaks/Dia.app/Contents/MacOS/Dia Helper", pristine), @"a helper beside Dia is left alone");
+    NSCAssert(!DPIsStagedDia("/Applications/.DiaTweaks/bin/diapatch", pristine), @"anything else staged is left alone");
+    NSCAssert(!DPIsStagedDia("/Applications/.DiaTweaksOld/Dia.app/Contents/MacOS/Dia", pristine), @"a folder that only shares the prefix is left alone");
+    NSCAssert(!DPIsStagedDia("/Applications/Dia.app/Contents/MacOS/Dia", pristine), @"the installed Dia is left alone");
+    NSCAssert(!DPIsStagedDia("/Contents/MacOS/Dia", pristine), @"a bare executable name is left alone");
+
+    gAppSupportRoot = makeTempDir();
+    pid_t quiet = spawnIdleCopy(DPAppSupport(@"Elsewhere/Dia.app/Contents/MacOS/Dia"));
+    DPStopOriginalDia();
+    NSCAssert(kill(quiet, 0) == 0, @"stopping with no original Dia running leaves other processes alone");
+
+    pid_t stale = spawnIdleCopy(DPAppSupport(@"DiaPatches/pristine/Dia.app/Contents/MacOS/Dia"));
+    __block int status = 0;
+    dispatch_semaphore_t reaped = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        waitpid(stale, &status, 0);
+        dispatch_semaphore_signal(reaped);
+    });
+    NSDate *start = NSDate.date;
+    DPStopOriginalDia();
+    NSTimeInterval took = -start.timeIntervalSinceNow;
+    NSCAssert(!dispatch_semaphore_wait(reaped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), @"the original Dia is stopped");
+    NSCAssert(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM, @"the original Dia is asked to quit before it is killed, got status %d", status);
+    NSCAssert(took < 0.2, @"a Dia that quits when asked costs no wait for the kill, took %.3fs", took);
+    NSCAssert(kill(quiet, 0) == 0, @"a process outside the original Dia survives");
+
+    pid_t stubborn = spawnCopyWithArg(DPAppSupport(@"DiaPatches/pristine/Dia.app/Contents/MacOS/Dia"), "--idle", YES);
+    __block int stubbornStatus = 0;
+    dispatch_semaphore_t stubbornReaped = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        waitpid(stubborn, &stubbornStatus, 0);
+        dispatch_semaphore_signal(stubbornReaped);
+    });
+    DPICloudPasswords.on = NO;
+    NSDate *installStart = NSDate.date;
+    DPICloudPasswords.install();
+    NSTimeInterval installTook = -installStart.timeIntervalSinceNow;
+    NSCAssert(installTook < 0.08, @"DPInstallICloudPasswords dispatches wait off the main thread so launch never stalls, took %.3fs", installTook);
+    NSCAssert(!dispatch_semaphore_wait(stubbornReaped, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)),
+              @"background cleanup escalates to SIGKILL when original Dia ignores SIGTERM");
+    NSCAssert(WIFSIGNALED(stubbornStatus) && WTERMSIG(stubbornStatus) == SIGKILL,
+              @"stubborn original Dia is reaped by SIGKILL after SIGTERM grace period, got %d", stubbornStatus);
+
+    kill(quiet, SIGKILL);
+    waitpid(quiet, NULL, 0);
     unlockAndRemove(gAppSupportRoot);
 }
 
@@ -267,17 +395,14 @@ static void testICloudPasswordsTemplatesAndChromeless(void) {
     writeJSON(templates, @{ @"name" : @"com.apple.passwordmanager", @"path" : appleHelper });
     gAppleManifests = @[ missingLib, templates, cryptex ];
 
-    // EPERM on Google/Chrome + /Library/Google/Chrome manifest missing (Templates present).
     NSString *google = DPAppSupport(@"Google");
     [NSFileManager.defaultManager createDirectoryAtPath:google withIntermediateDirectories:YES attributes:nil error:nil];
     NSCAssert(chflags(google.fileSystemRepresentation, UF_IMMUTABLE) == 0, @"uchg google");
 
-    // Off-tweak invariant: turning off when never on creates nothing.
     DPICloudPasswords.on = NO;
     DPICloudPasswords.apply(&DPICloudPasswords);
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:DPAppSupport(@"Dia/User Data")], @"off iCloud Passwords must not create Dia dir");
 
-    // Pre-existing OpenPasswordsHelper manifest in Dia/User Data should be backed up and restored.
     NSString *diaDir = DPAppSupport(@"Dia/User Data/NativeMessagingHosts");
     NSString *openPath = [diaDir stringByAppendingPathComponent:@"com.openpasswords.icloud.json"];
     writeJSON(openPath, @{ @"name" : @"com.openpasswords.icloud", @"path" : @"/Applications/OpenPasswords.app/Contents/MacOS/OpenPasswordsHelper" });
@@ -292,13 +417,11 @@ static void testICloudPasswordsTemplatesAndChromeless(void) {
     NSCAssert([readJSON(openPath)[@"path"] isEqual:DPAppSupport(@"DiaPatches/bin/diapatch")], @"OpenPasswords relay written to Dia/User Data");
     NSCAssert([NSFileManager.defaultManager fileExistsAtPath:DPAppSupport(@"DiaPatches/com.openpasswords.icloud.json")], @"original OpenPasswords manifest kept");
 
-    // Turning off removes relays and restores original OpenPasswords manifest.
     DPICloudPasswords.on = NO;
     DPICloudPasswords.apply(&DPICloudPasswords);
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:diaApple], @"Apple relay removed when off");
     NSCAssert([[readJSON(openPath)[@"path"] lastPathComponent] isEqual:@"OpenPasswordsHelper"], @"original OpenPasswords manifest restored");
 
-    // Transition from Chrome-less -> Chrome installed migrates relay and removes stale Dia copy.
     DPICloudPasswords.on = YES;
     DPICloudPasswords.apply(&DPICloudPasswords);
     NSCAssert([NSFileManager.defaultManager fileExistsAtPath:diaApple], @"Dia relay exists before Chrome install");
@@ -312,7 +435,6 @@ static void testICloudPasswordsTemplatesAndChromeless(void) {
     DPICloudPasswords.apply(&DPICloudPasswords);
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:chromeApple], @"Chrome Apple relay removed when off");
 
-    // #384: existing read-only Chrome NativeMessagingHosts still reports sudo chown repair.
     NSString *chromeDir = chromeApple.stringByDeletingLastPathComponent;
     chmod(chromeDir.fileSystemRepresentation, 0555);
     DPICloudPasswords.on = YES;
@@ -323,20 +445,17 @@ static void testICloudPasswordsTemplatesAndChromeless(void) {
     [NSFileManager.defaultManager removeItemAtPath:DPAppSupport(@"Google/Chrome") error:nil];
     NSCAssert(chflags(google.fileSystemRepresentation, UF_IMMUTABLE) == 0, @"uchg google again");
 
-    // Broken /Library manifest (non-executable path) falls through to Cryptex manifest.
     writeJSON(missingLib, @{ @"name" : @"com.apple.passwordmanager", @"path" : @"/nonexistent/helper" });
     [NSFileManager.defaultManager removeItemAtPath:templates error:nil];
     writeJSON(cryptex, @{ @"name" : @"com.apple.passwordmanager", @"path" : appleHelper });
     NSCAssert([DPAppleHelperPath() isEqualToString:appleHelper], @"must skip broken primary and use Cryptex fallback");
 
-    // Missing everywhere reports missing Apple helper.
     [NSFileManager.defaultManager removeItemAtPath:cryptex error:nil];
     DPICloudPasswords.on = YES;
     DPICloudPasswords.apply(&DPICloudPasswords);
     problem = DPICloudPasswords.ready(&DPICloudPasswords);
     NSCAssert([problem containsString:@"doesn’t have Apple’s iCloud Passwords helper"], @"missing helper message expected, got: %@", problem);
 
-    // diapatch PasswordsHost.m appleHelperIn & onePasswordHostIn parity.
     writeJSON(templates, @{ @"name" : @"com.apple.passwordmanager", @"path" : appleHelper });
     NSCAssert([appleHelperIn(@[ missingLib, templates, cryptex ]) isEqualToString:appleHelper], @"diapatch appleHelperIn falls back to Templates");
     NSCAssert(appleHelperIn(@[ missingLib ]) == nil, @"diapatch appleHelperIn rejects non-executable path");
@@ -347,7 +466,15 @@ static void testICloudPasswordsTemplatesAndChromeless(void) {
     NSDictionary *op = onePasswordHostIn(@[ DPAppSupport(@"Google/Chrome/NativeMessagingHosts"), diaDir ]);
     NSCAssert([op[@"path"] hasSuffix:@"/1Password-BrowserSupport"], @"diapatch onePasswordHostIn falls back to Dia/User Data");
 
-    // Live system smoke check: on macOS 14+, DPAppleHelper() finds Apple's real executable.
+    DPICloudPasswords.on = NO;
+    DPICloudPasswords.apply(&DPICloudPasswords);
+    writeJSON(openPath, @{ @"name" : @"com.openpasswords.icloud", @"path" : @42 });
+    DPICloudPasswords.on = YES;
+    DPICloudPasswords.apply(&DPICloudPasswords);
+    NSCAssert([readJSON(openPath)[@"path"] isEqual:@42], @"a host file whose path isn't a string is left alone, not crashed on");
+    DPICloudPasswords.on = NO;
+    DPICloudPasswords.apply(&DPICloudPasswords);
+
     NSString *liveHelper = DPAppleHelper();
     if (liveHelper) NSCAssert([NSFileManager.defaultManager isExecutableFileAtPath:liveHelper], @"live Apple helper must be executable");
 
@@ -377,7 +504,6 @@ static void testBitwardenAndOnePasswordChromeless(void) {
     DPBitwarden.apply(&DPBitwarden);
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:diaBw], @"Bitwarden removes our Dia manifest when off");
 
-    // Third-party Bitwarden manifest is untouched when toggling on and off.
     writeJSON(diaBw, @{ @"name" : @"com.8bit.bitwarden", @"description" : @"Bitwarden desktop", @"path" : proxy });
     DPBitwarden.on = YES;
     DPBitwarden.apply(&DPBitwarden);
@@ -386,7 +512,6 @@ static void testBitwardenAndOnePasswordChromeless(void) {
     DPBitwarden.apply(&DPBitwarden);
     NSCAssert([NSFileManager.defaultManager fileExistsAtPath:diaBw], @"Bitwarden does not delete third-party manifest when off");
 
-    // #384: existing read-only Chrome NativeMessagingHosts still reports sudo chown repair.
     NSCAssert(chflags(google.fileSystemRepresentation, 0) == 0, @"nouchg google");
     NSString *chromeDir = DPAppSupport(@"Google/Chrome/NativeMessagingHosts");
     [NSFileManager.defaultManager createDirectoryAtPath:chromeDir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -399,7 +524,6 @@ static void testBitwardenAndOnePasswordChromeless(void) {
     [NSFileManager.defaultManager removeItemAtPath:DPAppSupport(@"Google/Chrome") error:nil];
     NSCAssert(chflags(google.fileSystemRepresentation, UF_IMMUTABLE) == 0, @"uchg google");
 
-    // OnePassword ready check sees manifest in Dia/User Data when Chrome folder is absent/EPERM.
     DPTesting = NO;
     NSString *diaOp = DPAppSupport(@"Dia/User Data/NativeMessagingHosts/com.1password.1password.json");
     writeJSON(diaOp, @{ @"name" : @"com.1password.1password", @"path" : @"/Applications/1Password.app/Contents/MacOS/1Password-BrowserSupport" });
@@ -423,14 +547,12 @@ static void testProtonPass(void) {
     chmod(hostBin.fileSystemRepresentation, 0755);
     NSCAssert([DPExecutableHostInApp(fakeApp) isEqualToString:hostBin], @"executable host binary discovered inside app");
 
-    // Off-tweak invariant: install while off creates nothing.
     gProtonPassHost = hostBin;
     DPProtonPass.on = NO;
     DPProtonPass.install();
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:DPAppSupport(@"Google")], @"off Proton Pass must not create Google dir");
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:DPAppSupport(@"Dia")], @"off Proton Pass must not create Dia dir");
 
-    // Missing app: ready() reports missing desktop app unless DPTesting is YES.
     gProtonPassHost = nil;
     DPProtonPass.on = YES;
     DPProtonPass.apply(&DPProtonPass);
@@ -441,7 +563,6 @@ static void testProtonPass(void) {
     NSCAssert(DPProtonPass.ready(&DPProtonPass) == nil, @"DPTesting passes when Proton Pass app is absent");
     DPTesting = NO;
 
-    // Standard install with full 3-origin JSON schema.
     gProtonPassHost = hostBin;
     NSArray<NSString *> *expectedOrigins = @[
         @"chrome-extension://ghmbeldphafepmbegfdlkpapadhbakde/",
@@ -460,12 +581,10 @@ static void testProtonPass(void) {
     NSCAssert([manifest[@"type"] isEqual:@"stdio"], @"manifest type");
     NSCAssert([manifest[@"allowed_origins"] isEqual:expectedOrigins], @"manifest allowed_origins: %@", manifest[@"allowed_origins"]);
 
-    // Off/pause removes our Chrome manifest.
     DPProtonPass.on = NO;
     DPProtonPass.apply(&DPProtonPass);
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:chromePp], @"off Proton Pass removes Chrome manifest");
 
-    // Chrome-less EPERM fallback writes to Dia/User Data/NativeMessagingHosts.
     [NSFileManager.defaultManager removeItemAtPath:DPAppSupport(@"Google/Chrome") error:nil];
     NSString *google = DPAppSupport(@"Google");
     [NSFileManager.defaultManager createDirectoryAtPath:google withIntermediateDirectories:YES attributes:nil error:nil];
@@ -477,14 +596,12 @@ static void testProtonPass(void) {
     NSDictionary *diaManifest = readJSON(diaPp);
     NSCAssert([diaManifest[@"path"] isEqual:hostBin] && [diaManifest[@"allowed_origins"] isEqual:expectedOrigins], @"Dia fallback manifest matches schema");
 
-    // Chrome later becomes available: re-apply migrates to Chrome and cleans stale Dia copy.
     NSCAssert(chflags(google.fileSystemRepresentation, 0) == 0, @"nouchg google");
     DPProtonPass.apply(&DPProtonPass);
     NSCAssert(DPProtonPass.ready(&DPProtonPass) == nil, @"Proton Pass ready after Chrome appears");
     NSCAssert([NSFileManager.defaultManager fileExistsAtPath:chromePp], @"manifest migrated to Chrome folder");
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:diaPp], @"stale Dia manifest removed");
 
-    // Off/pause cleans up Chrome-less Dia copy too.
     DPProtonPass.on = NO;
     DPProtonPass.apply(&DPProtonPass);
     [NSFileManager.defaultManager removeItemAtPath:DPAppSupport(@"Google/Chrome") error:nil];
@@ -496,7 +613,6 @@ static void testProtonPass(void) {
     DPProtonPass.install();
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:diaPp], @"off/install removes Dia fallback manifest");
 
-    // Preserving user/app-owned manifest across on/off, plus broken/invalid manifest diagnostics.
     writeJSON(diaPp, @{
         @"name" : @"me.proton.pass.nm",
         @"description" : @"Proton Pass host for native messaging with the desktop app",
@@ -524,7 +640,6 @@ static void testProtonPass(void) {
     NSCAssert(invalidMsg && [invalidMsg containsString:@"isn’t a valid host file"], @"invalid host message expected, got: %@", invalidMsg);
     [NSFileManager.defaultManager removeItemAtPath:diaPp error:nil];
 
-    // Stale DiaTweaks Dia copy is removed even when Chrome gains a third-party manifest.
     DPProtonPass.on = YES;
     DPProtonPass.apply(&DPProtonPass);
     NSCAssert([NSFileManager.defaultManager fileExistsAtPath:diaPp], @"ours written in Dia");
@@ -535,21 +650,60 @@ static void testProtonPass(void) {
     NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:diaPp], @"stale DiaTweaks copy cleaned when Chrome has third-party manifest");
     [NSFileManager.defaultManager removeItemAtPath:chromePp error:nil];
 
-    // #384: existing read-only Chrome NativeMessagingHosts reports sudo chown repair.
     NSString *chromeDir = chromePp.stringByDeletingLastPathComponent;
     chmod(chromeDir.fileSystemRepresentation, 0555);
     DPProtonPass.on = YES;
     DPProtonPass.apply(&DPProtonPass);
     NSString *permMsg = DPProtonPass.ready(&DPProtonPass);
     NSCAssert(permMsg && [permMsg containsString:@"sudo chown -R \"$(whoami)\""], @"#384 Proton Pass repair expected, got: %@", permMsg);
+    chmod(chromeDir.fileSystemRepresentation, 0755);
+
+    NSString *symlinkApp = [gAppSupportRoot stringByAppendingPathComponent:@"ProtonPassLink.app"];
+    NSCAssert([NSFileManager.defaultManager createSymbolicLinkAtPath:symlinkApp withDestinationPath:fakeApp error:nil], @"create app symlink");
+    NSCAssert([DPExecutableHostInApp(symlinkApp) hasSuffix:@"/ProtonPassLink.app/Contents/Resources/assets/proton_pass_nm_host"],
+              @"symlinked Proton Pass app discovers executable host");
+
+    NSString *dirApp = [gAppSupportRoot stringByAppendingPathComponent:@"DirHost.app"];
+    NSString *dirHost = [dirApp stringByAppendingPathComponent:@"Contents/Resources/assets/proton_pass_nm_host"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dirHost withIntermediateDirectories:YES attributes:nil error:nil];
+    NSCAssert(DPExecutableHostInApp(dirApp) == nil, @"directory named proton_pass_nm_host must be rejected");
+    writeJSON(chromePp, @{ @"name" : @"me.proton.pass.nm", @"description" : @"Proton Pass host", @"path" : dirHost });
+    DPProtonPass.apply(&DPProtonPass);
+    NSString *dirReadyMsg = DPProtonPass.ready(&DPProtonPass);
+    NSCAssert(dirReadyMsg && [dirReadyMsg containsString:@"Quit and reopen Proton Pass"],
+              @"ready() must reject directory path in manifest, got: %@", dirReadyMsg);
+    [NSFileManager.defaultManager removeItemAtPath:chromePp error:nil];
+
+    NSString *brokenApp = [gAppSupportRoot stringByAppendingPathComponent:@"BrokenHost.app"];
+    NSString *brokenHost = [brokenApp stringByAppendingPathComponent:@"Contents/Resources/assets/proton_pass_nm_host"];
+    [NSFileManager.defaultManager createDirectoryAtPath:brokenHost.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    [NSFileManager.defaultManager createSymbolicLinkAtPath:brokenHost withDestinationPath:@"/nonexistent/proton_pass_nm_host" error:nil];
+    NSCAssert(DPExecutableHostInApp(brokenApp) == nil, @"broken symlink at host binary must be rejected");
+
+    writeJSON(chromePp, @{ @"name" : @"other.host", @"description" : @"DiaTweaks link to the Proton Pass app", @"path" : hostBin });
+    DPProtonPass.on = NO;
+    DPProtonPass.apply(&DPProtonPass);
+    NSCAssert([NSFileManager.defaultManager fileExistsAtPath:chromePp], @"manifest with wrong name must not be deleted even if description matches");
+    [NSFileManager.defaultManager removeItemAtPath:chromePp error:nil];
+
+    gProtonPassHost = hostBin;
+    DPProtonPass.on = YES;
+    DPProtonPass.apply(&DPProtonPass);
+    NSCAssert([NSFileManager.defaultManager fileExistsAtPath:chromePp], @"DiaTweaks manifest installed before uninstall");
+    gProtonPassHost = nil;
+    DPProtonPass.apply(&DPProtonPass);
+    NSCAssert(![NSFileManager.defaultManager fileExistsAtPath:chromePp], @"uninstalling Proton Pass cleans up stale DiaTweaks manifest");
 
     unlockAndRemove(gAppSupportRoot);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--idle")) return sleep(30), 0;
     @autoreleasepool {
         testHostFolderFallback();
         testPasskeysChromelessAndTransition();
+        testPasskeysTrustOnlyTheirHelper();
+        testICloudPasswordsStopsOnlyStagedDia();
         testICloudPasswordsTemplatesAndChromeless();
         testBitwardenAndOnePasswordChromeless();
         testProtonPass();

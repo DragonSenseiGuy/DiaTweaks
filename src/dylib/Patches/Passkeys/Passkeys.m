@@ -1,5 +1,6 @@
 #import "StdPatch/StdPatch.h"
 #import "Updates/Updates.h"
+#import <libproc.h>
 #import <mach-o/getsect.h>
 #import <mach-o/ldsyms.h>
 
@@ -8,6 +9,7 @@ extern DPPatch DPPasskeys;
 static NSString *const kExtensionID = @"ljonmeeapeagnkmjklinbocjbjepecce";
 
 static NSString *const kFiles[] = { @"manifest.json", @"page.js", @"bridge.js", @"worker.js" };
+static const int kFileCount = sizeof kFiles / sizeof *kFiles;
 
 static NSString *const kHostFile = @"com.diapatches.passkeys.json";
 
@@ -26,11 +28,20 @@ static BOOL DPWrite(NSData *data, NSString *path) {
     return NO;
 }
 
+static void DPRemoveHostManifests(NSString *keep) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *dir in DPHostFolders()) {
+        if ([dir isEqualToString:keep]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:kHostFile];
+        if ([fm fileExistsAtPath:path]) [fm removeItemAtPath:path error:nil];
+    }
+}
+
 static BOOL DPSetUpPasskeys(void) {
     gWriteError = nil;
     gWritePath = nil;
     NSString *folder = DPExtensionFolder();
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < kFileCount; i++) {
         NSString *section = [@"__pk_" stringByAppendingString:kFiles[i].stringByDeletingPathExtension];
         unsigned long size = 0;
         uint8_t *bytes = getsectiondata(&_mh_dylib_header, "__TEXT", section.UTF8String, &size);
@@ -53,12 +64,7 @@ static BOOL DPSetUpPasskeys(void) {
     if (!DPWrite([NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:nil],
                  [hostFolder stringByAppendingPathComponent:kHostFile]))
         return NO;
-    NSFileManager *fm = NSFileManager.defaultManager;
-    for (NSString *dir in DPHostFolders()) {
-        if ([dir isEqualToString:hostFolder]) continue;
-        NSString *stale = [dir stringByAppendingPathComponent:kHostFile];
-        if ([fm fileExistsAtPath:stale]) [fm removeItemAtPath:stale error:nil];
-    }
+    DPRemoveHostManifests(hostFolder);
     return YES;
 }
 
@@ -66,7 +72,7 @@ static NSString *DPPasskeysProblem(DPPatch *patch) {
     NSString *folder = DPExtensionFolder();
     if (gWriteError) return DPWriteProblem(gWritePath ?: folder, gWriteError);
     NSFileManager *fm = NSFileManager.defaultManager;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < kFileCount; i++) {
         NSString *file = [folder stringByAppendingPathComponent:kFiles[i]];
         if (![fm fileExistsAtPath:file]) return [NSString stringWithFormat:@"%@ is missing.", file];
     }
@@ -76,8 +82,19 @@ static NSString *DPPasskeysProblem(DPPatch *patch) {
 
 static BOOL gExtensionLoaded;
 
+// Any local process can post these notifications, so only the copy of Dia that diapatch launched for passkeys is trusted.
+static BOOL DPIsPasskeyHelper(pid_t pid) {
+    char path[PROC_PIDPATHINFO_MAXSIZE], bundle[PATH_MAX];
+    if (pid <= 0 || pid == getpid() || proc_pidpath(pid, path, sizeof path) <= 0) return NO;
+    if (!realpath(DPAppSupport(@"DiaPatches/pristine/Dia.app").fileSystemRepresentation, bundle)) return NO;
+    size_t length = strlen(bundle);
+    return !strncmp(path, bundle, length) && path[length] == '/';
+}
+
 static void DPShowHelper(NSNotification *note) {
-    NSRunningApplication *helper = [NSRunningApplication runningApplicationWithProcessIdentifier:[note.object intValue]];
+    pid_t pid = [note.object isKindOfClass:NSString.class] ? [note.object intValue] : 0;
+    if (!DPPasskeys.on || !DPIsPasskeyHelper(pid)) return;
+    NSRunningApplication *helper = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     void (^show)(void) = ^{ [helper activateFromApplication:NSRunningApplication.currentApplication options:NSApplicationActivateAllWindows]; };
     if (![note.name hasSuffix:@"signIn"]) return show();
     NSAlert *alert = [NSAlert new];
@@ -91,12 +108,8 @@ static void DPShowHelper(NSNotification *note) {
 static void DPInstallPasskeys(void) {
     NSString *folder = DPExtensionFolder();
     if (!DPPasskeys.on) {
-        NSFileManager *fm = NSFileManager.defaultManager;
-        [fm removeItemAtPath:folder error:nil];
-        for (NSString *dir in DPHostFolders()) {
-            NSString *path = [dir stringByAppendingPathComponent:kHostFile];
-            if ([fm fileExistsAtPath:path]) [fm removeItemAtPath:path error:nil];
-        }
+        [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+        DPRemoveHostManifests(nil);
         DPDropExtension(folder);
         return;
     }
@@ -121,10 +134,11 @@ DP_PATCH(DPPasskeys) {
     .key = @"passkeys",
     .order = 100,
     .title = @"Allow iCloud Passkeys",
-    .detail = @"Sign in to sites with passkeys saved in Apple Passwords. A patched Dia can’t reach them, so the original Dia that DiaTweaks keeps opens behind the Touch ID prompt, then quits. Experimental.",
+    .detail = @"Sign in to sites with passkeys saved in Apple Passwords. A patched Dia can’t reach them, so the original Dia that DiaTweaks keeps opens behind the Touch ID prompt, then quits. A password manager with passkeys of its own, such as Proton Pass, keeps its prompt.",
     .symbol = @"person.badge.key.fill",
     .tint = @"systemGreenColor",
     .section = @"Passwords",
+    .group = @"passwordManagers",
     .relaunch = YES,
     .install = DPInstallPasskeys,
     .apply = DPApplyPasskeys,

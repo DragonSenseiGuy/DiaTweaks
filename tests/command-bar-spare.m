@@ -7,6 +7,7 @@ static CFTimeInterval gIdleSeconds = 10;
 #import "Patches/CommandBar/HideTabButton.m"
 #import "Patches/CommandBar/CommandBarSpare.m"
 #import "Patches/CommandBar/CommandBarSpareMaker.m"
+#import "runloop.h"
 
 DPPatch DPCommandBar, DPCommandBarKeepText, DPNewTabNextToCurrent;
 NSNotificationName const DPPatchesDidChangeNotification = @"DPPatchesDidChange";
@@ -66,6 +67,13 @@ const uintptr_t DPFirstFill = 4;
 @interface RenderWidgetHostViewCocoa : NSView
 @end
 @implementation RenderWidgetHostViewCocoa
+- (BOOL)acceptsFirstResponder { return YES; }
+@end
+
+@interface DPPeekCard : NSView
+@property(strong) NSView *host;
+@end
+@implementation DPPeekCard
 @end
 
 @interface DPTestWindow : NSWindow
@@ -73,6 +81,10 @@ const uintptr_t DPFirstFill = 4;
 @end
 @implementation DPTestWindow
 - (NSResponder *)firstResponder { return self.fakeResponder ?: super.firstResponder; }
+- (BOOL)makeFirstResponder:(NSResponder *)responder {
+    self.fakeResponder = responder;
+    return [super makeFirstResponder:responder];
+}
 @end
 
 static DPFakeDefaults *gDefaults;
@@ -83,15 +95,24 @@ static BOOL gAppActive = YES, gSendActionResult = YES;
 static int gSendActionCalls;
 static NSMutableDictionary<NSString *, NSTextView *> *gBarTexts;
 static NSMutableArray<NSNumber *> *gDismissedHiddenStates;
+static NSMutableArray<NSString *> *gClosedBarTabs;
 static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *gBlanks, *gSplits;
 
-NSUserDefaults *DPSettings(void) { return (NSUserDefaults *)gDefaults; }
+static NSString *gSuiteAsked;
+static id DPDefaults_initWithSuite(id self, SEL _cmd, NSString *suite) {
+    if (![suite isEqualToString:@"com.diapatches.spare-domain"]) return DPCallOriginal(DPDefaults_initWithSuite, self, suite);
+    gSuiteAsked = suite;
+    return gDefaults;
+}
 NSTextView *DPBarText(DPCommandBarOverlay *overlay) { return overlay.openedTab ? gBarTexts[DPTabID(overlay.openedTab)] : nil; }
 void DPFocusBar(DPCommandBarOverlay *overlay) {}
 void DPShowShade(DPCommandBarOverlay *overlay) {}
 id DPWatchKeys(DPCommandBarOverlay *overlay) { return nil; }
 void DPWatch(DPCommandBarOverlay *overlay) {}
 void DPCancelCommandBar(DPCommandBarOverlay *overlay) {}
+static NSMutableArray<NSWindow *> *gNotedFront;
+void DPNoteFrontTab(NSWindow *window) { [gNotedFront addObject:window]; }
+void DPCloseBarTab(NSWindow *window, id tab) { [gClosedBarTabs addObject:DPTabID(tab) ?: @""]; DPCloseTab(tab); }
 void DPShowHiddenBars(void) {}
 BOOL DPHasStrip(NSWindow *window) { return NO; }
 NSView *DPBlankPage(NSWindow *window) { return nil; }
@@ -127,6 +148,7 @@ id DPDismiss(DPCommandBarOverlay *overlay, BOOL closing) {
 void DPInstallFrozenLists(void) {}
 void DPFreezeLists(NSWindow *window) {}
 NSArray<NSString *> *DPListedTabs(NSWindow *window) { return @[]; }
+BOOL DPListsTab(NSView *view, NSString *tabID) { return YES; }
 void DPRelayoutLists(void) {}
 NSString *DPVerifyHiddenRows(void) { return nil; }
 void DPInstallHiddenStripTab(void) {}
@@ -134,13 +156,17 @@ void DPHoldStrips(NSWindow *window) {}
 void DPReleaseStrips(void) {}
 NSString *DPStripTabID(NSView *tabView) { return nil; }
 BOOL DPSelectionLayoutKnown(void) { return YES; }
-uintptr_t *DPSelectionStyle(NSView *background) { return NULL; }
-uint8_t *DPTabShape(NSView *background) { return NULL; }
+static uintptr_t gStyle;
+static uint8_t gShape;
+static NSView *gStyled;
+static NSArray *gLook;
+uintptr_t *DPSelectionStyle(NSView *background) { return background && background == gStyled ? &gStyle : NULL; }
+uint8_t *DPTabShape(NSView *background) { return background && background == gStyled ? &gShape : NULL; }
 NSView *DPTabShapeView(NSView *background) { return nil; }
-BOOL DPStyleSelected(uintptr_t style) { return NO; }
+BOOL DPStyleSelected(uintptr_t style) { return style == 0 || style >= DPFirstFill; }
 BOOL DPDrawnSelected(NSView *background) { return NO; }
 void DPNoteLook(NSView *background) {}
-NSArray *DPSelectedLook(NSView *button) { return nil; }
+NSArray *DPSelectedLook(NSView *button) { return gLook; }
 BOOL DPSwitchingTo(NSView *background) { return NO; }
 void DPEndSwitch(NSWindow *window) {}
 void DPUnselectFrontTab(NSView *background, BOOL standingIn) {}
@@ -152,6 +178,7 @@ void DPInstallPress(void) {}
 static BOOL DPApp_isActive(NSApplication *self, SEL _cmd) { return gAppActive; }
 static NSWindow *DPApp_keyWindow(NSApplication *self, SEL _cmd) { return gKeyWindow; }
 static NSArray<NSWindow *> *DPApp_windows(NSApplication *self, SEL _cmd) { return gWindows; }
+static NSUInteger DPEvent_pressedMouseButtons(id self, SEL _cmd) { return 0; }
 static BOOL DPApp_sendAction(NSApplication *self, SEL _cmd, SEL action, id target, id sender) {
     gSendActionCalls++;
     return gSendActionResult;
@@ -195,14 +222,18 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         gDefaults = [DPFakeDefaults new];
+        setenv("DIATWEAKS_DOMAIN", "com.diapatches.spare-domain", 1);
+        DPHookClass(NSUserDefaults.class, @selector(initWithSuiteName:), (IMP)DPDefaults_initWithSuite);
         gDelegate = [DPFakeAppDelegate new];
         gDelegate.appleScriptWindows = [NSMutableArray array];
         gBarTexts = [NSMutableDictionary dictionary];
         gDismissedHiddenStates = [NSMutableArray array];
+        gClosedBarTabs = [NSMutableArray array];
         gBlanks = [NSMutableDictionary dictionary];
         gSplits = [NSMutableDictionary dictionary];
         NSApp.delegate = (id)gDelegate;
 
+        DPHookClass(object_getClass(NSEvent.class), @selector(pressedMouseButtons), (IMP)DPEvent_pressedMouseButtons);
         DPHookClass(NSApp.class, @selector(isActive), (IMP)DPApp_isActive);
         DPHookClass(NSApp.class, @selector(keyWindow), (IMP)DPApp_keyWindow);
         DPHookClass(NSApp.class, @selector(windows), (IMP)DPApp_windows);
@@ -246,15 +277,29 @@ int main(void) {
         swB.appleScriptProfiles = [NSMutableArray arrayWithObject:profB];
         [gDelegate.appleScriptWindows addObjectsFromArray:@[ swA, swB ]];
 
-        DPExpectNewTab(winA);
+        DPExpectNewTab(winB);
         DPFakeTab *lateB = DPMakeTab(@"late-B", @"");
         [profB.appleScriptTabs addObject:lateB];
-        DPHideTabRow(@"late-B", winB);
         CHECK(DPHidesTab(@"late-B"), "expected tab still matches DPHidesTab during the 1 s window");
-        CHECK(!DPHiddenTab(@"late-B"), "unhidden tab in second window is not DPHiddenTab");
+        CHECK(!DPHiddenTab(@"late-B"), "a tab no bar has hidden yet is not DPHiddenTab");
         DPCommandBarOverlay *overlayB = DPMakeOverlay(winB, lateB, pageB);
         CHECK(!DPParkSpare(overlayB) && !DPSpareIn(winB), "DPParkSpare refuses to park an unhidden expected tab");
         DPStopExpecting();
+
+        DPExpectNewTab(winA);
+        DPExpectNewTab(winB);
+        CHECK(DPHidingATab(winA) && DPHidingATab(winB), "⌘T in a second window keeps the first window's expectation");
+        DPHideTabRow(@"new-A", winA);
+        CHECK(DPHiddenTab(@"new-A") && DPHidingATab(winA), "the first window's new tab still hides after ⌘T in another window");
+        CHECK(DPHidingATab(winB) && DPHidesTab(@"new-B"), "hiding a tab resolves only its own window's expectation");
+        DPForgetWindow(winB);
+        CHECK(!DPHidingATab(winB) && DPHiddenTab(@"new-A"), "closing a window forgets only its own expectation and tabs");
+        DPShowTabRow(@"new-A", NO);
+        DPStopExpecting();
+        DPHideTabRow(@"unannounced-B", winB);
+        CHECK(DPHiddenTab(@"unannounced-B") && DPHidingATab(winB) && !DPHidingATab(winA),
+              "with no ⌘T pending, the bar's tab still hides, in its own window only (#606)");
+        DPShowTabRow(@"unannounced-B", NO);
 
         DPFakeTab *spareA = DPAddHiddenTab(winA, profA, @"spare-A");
         CHECK(DPHiddenTab(@"spare-A"), "hidden tab in expected window is DPHiddenTab");
@@ -287,8 +332,8 @@ int main(void) {
         CHECK(DPParkSpare(DPMakeOverlay(winA, spareA3, pageA)), "parks spareA3");
         swA.activeTab = spareA3;
         CHECK(DPAdoptSpare(winA, pageView), "adopts spareA3");
-        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.38]];
-        CHECK(spareA3.closed, "adopt timer closes an unused empty spare in a multi-tab space");
+        DPPumpUntil(^BOOL { return spareA3.closed; });
+        CHECK(spareA3.closed && [gClosedBarTabs containsObject:@"spare-A3"], "adopt timer closes an unused empty spare in a multi-tab space as a bar tab");
         [profA.appleScriptTabs removeObject:spareA2];
         [profA.appleScriptTabs removeObject:spareA3];
         swA.activeTab = pageA;
@@ -300,15 +345,17 @@ int main(void) {
         gSendActionCalls = 0;
         gSendActionResult = NO;
         DPWanted = YES;
-        DPSpareUntil = 0;
+        [DPSpareAttempts removeAllObjects];
+        gNotedFront = [NSMutableArray array];
         DPMakeSpare();
-        CHECK(gSendActionCalls == 1 && DPWanted && DPSpareUntil == 0, "failed sendAction re-arms DPWanted and clears DPSpareUntil");
+        CHECK(gSendActionCalls == 1 && DPWanted && !DPMakingSpareIn(winA), "failed sendAction re-arms DPWanted and drops the attempt");
+        CHECK(gNotedFront.count == 1 && gNotedFront.firstObject == winA, "a spare's new tab comes from the tab in front, which is noted before Dia makes it (#628)");
 
         gSendActionResult = YES;
         DPMakeSpare();
-        CHECK(gSendActionCalls == 2 && !DPWanted && DPSpareUntil > CACurrentMediaTime(), "successful sendAction starts spare wait");
+        CHECK(gSendActionCalls == 2 && !DPWanted && DPMakingSpareIn(winA) && !DPMakingSpareIn(winB), "successful sendAction starts the spare wait in its own window");
         DPStopExpecting();
-        DPSpareUntil = CACurrentMediaTime() - 1;
+        [DPSpareAttempts setObject:@(CACurrentMediaTime() - 1) forKey:winA];
         DPMakeSpare();
         CHECK(gSendActionCalls == 3, "lapsed attempt with no spare re-arms DPWanted on next tick");
         DPStopExpecting();
@@ -316,7 +363,7 @@ int main(void) {
         DPFakeTab *spareKeep = DPAddHiddenTab(winA, profA, @"spare-keep");
         CHECK(DPParkSpare(DPMakeOverlay(winA, spareKeep, pageA)), "parks spareKeep in winA");
         DPWanted = NO;
-        DPSpareUntil = 0;
+        [DPSpareAttempts removeAllObjects];
         RenderWidgetHostViewCocoa *webB = [[RenderWidgetHostViewCocoa alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
         [winB.contentView addSubview:webB];
         winB.fakeResponder = webB;
@@ -358,13 +405,15 @@ int main(void) {
         CHECK(DPSpareTimer == nil, "timer stays nil when spares are effectively off");
         DPCommandBarHideTab.unavailable = NO;
         CHECK(DPSparesOn(), "DPSparesOn is YES when dependencies are on and available");
+        DPNewTabNextToCurrent.on = YES;
+        CHECK(!DPSparesOn(), "DPSparesOn is NO with Open New Tabs Next to Current, whose bar tab is placed when kept");
+        DPNewTabNextToCurrent.on = NO;
         DPApplySpares(&DPCommandBarSpare);
         CHECK(DPSpareTimer != nil && DPSpareTimer.valid, "apply creates the 1 Hz timer when on");
         DPCommandBarSpare.on = NO;
         DPApplySpares(&DPCommandBarSpare);
         CHECK(DPSpareTimer == nil && !DPSpareIn(winA), "turning off invalidates the timer and drops any spare");
 
-        // Regression: DPDropSpare must never close a space's only tab or a navigated tab.
         DPCommandBarSpare.on = YES;
         DPFakeTab *onlySpare = DPAddHiddenTab(winA, profA, @"only-spare");
         [profA.appleScriptTabs removeAllObjects];
@@ -380,15 +429,14 @@ int main(void) {
         DPDropSpare(winA);
         CHECK(!navSpare.closed && !DPSpareIn(winA), "DPDropSpare does not close a navigated tab");
 
-        // Regression: DPForgetSpare (window close) clears spare & noted ID without calling DPCloseTab.
         DPFakeTab *closingSpare = DPAddHiddenTab(winA, profA, @"closing-spare");
         DPSet(winA, &DPSpareKey, DPMakeOverlay(winA, closingSpare, pageA));
         DPNoteSpare(@"closing-spare", YES);
+        CHECK([gSuiteAsked isEqual:@"com.diapatches.spare-domain"], "the tabs the bar leaves behind are noted in DIATWEAKS_DOMAIN's domain, not the real one");
         DPForgetSpare(winA);
         CHECK(!closingSpare.closed && !DPSpareIn(winA) && ![gDefaults.store[DPSparesKey] containsObject:@"closing-spare"],
               "DPForgetSpare clears spare and persisted ID without closing tab");
 
-        // Regression: DPMakeSpare stops the 1 Hz timer when spares turn off without a notification.
         DPApplySpares(&DPCommandBarSpare);
         CHECK(DPSpareTimer != nil && DPSpareTimer.valid, "timer active while spares on");
         DPCommandBar.on = NO;
@@ -396,7 +444,6 @@ int main(void) {
         CHECK(DPSpareTimer == nil, "DPMakeSpare invalidates timer when DPCommandBar turns off");
         DPCommandBar.on = YES;
 
-        // Regression: DPApplyHideTab turning off stops spare timer and clears hidden/parked state.
         DPApplySpares(&DPCommandBarSpare);
         DPFakeTab *hidTab = DPAddHiddenTab(winA, profA, @"hid-tab");
         DPCommandBarHideTab.on = NO;
@@ -404,6 +451,154 @@ int main(void) {
         CHECK(DPSpareTimer == nil && !DPHidden.count && !DPParked.count && !DPOwner.count,
               "turning HideTab off stops spare timer and clears hidden/parked tables");
         (void)hidTab;
+
+        DPCommandBarHideTab.on = YES;
+        DPCommandBarSpare.on = YES;
+        DPCommandBar.on = YES;
+        [profA.appleScriptTabs removeAllObjects];
+        [profA.appleScriptTabs addObject:pageA];
+        swA.activeTab = pageA;
+        DPPeekCard *peekCard = [[DPPeekCard alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+        RenderWidgetHostViewCocoa *peekWeb = [[RenderWidgetHostViewCocoa alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+        peekCard.host = peekWeb;
+        [peekCard addSubview:peekWeb];
+        [winA.contentView addSubview:peekCard];
+        winA.fakeResponder = peekWeb;
+        gIdleSeconds = 10;
+        gSendActionCalls = 0;
+        DPWanted = YES;
+        [DPSpareAttempts removeAllObjects];
+        DPMakeSpare();
+        CHECK(gSendActionCalls == 0, "DPMakeSpare does not create a background spare while a visible Peek card is open");
+
+        DPFakeTab *overPeekSpare = DPAddHiddenTab(winA, profA, @"over-peek-spare");
+        DPCommandBarOverlay *overPeekOverlay = DPMakeOverlay(winA, overPeekSpare, pageA);
+        [winA.contentView addSubview:overPeekOverlay];
+        winA.fakeResponder = overPeekOverlay;
+        CHECK(DPParkSpare(overPeekOverlay), "DPParkSpare succeeds over a visible Peek card");
+        CHECK(winA.firstResponder == peekWeb, "DPParkSpare focuses visible Peek web view instead of covered tab");
+        DPDropSpare(winA);
+        [overPeekOverlay removeFromSuperview];
+        peekCard.hidden = YES;
+        winA.fakeResponder = webA;
+        DPWanted = YES;
+        [DPSpareAttempts removeAllObjects];
+        gSendActionCalls = 0;
+        DPMakeSpare();
+        CHECK(gSendActionCalls == 1, "DPMakeSpare resumes once Peek card is parked/hidden");
+        DPStopExpecting();
+        [peekCard removeFromSuperview];
+
+        DPCommandBarSpare.on = YES;
+        DPCommandBarHideTab.on = YES;
+        peekCard.hidden = NO;
+        [profA.appleScriptTabs removeAllObjects];
+        [profA.appleScriptTabs addObject:pageA];
+        swA.appleScriptProfiles = [NSMutableArray arrayWithObject:profA];
+        swA.activeTab = pageA;
+        DPFakeTab *otherSpaceTab = DPMakeTab(@"other-space", @"https://example.com");
+        DPFakeProfile *otherSpace = [DPFakeProfile new];
+        otherSpace.appleScriptTabs = [NSMutableArray arrayWithObject:otherSpaceTab];
+        DPFakeTab *leftSpare = DPAddHiddenTab(winA, profA, @"left-space-spare");
+        CHECK(DPParkSpare(DPMakeOverlay(winA, leftSpare, pageA)) && DPSpareIn(winA), "a spare parks in its own space");
+        swA.appleScriptProfiles = [NSMutableArray arrayWithObjects:otherSpace, profA, nil];
+        swA.activeTab = otherSpaceTab;
+        CHECK(!DPShowSpare(winA) && !DPSpareIn(winA), "a spare left in another space isn't shown when the bar opens there");
+        CHECK(leftSpare.closed && !otherSpaceTab.closed && !pageA.closed, "dropping the left spare closes only the spare, not the new space's tabs");
+        CHECK([gClosedBarTabs containsObject:@"left-space-spare"] && ![gClosedBarTabs containsObject:@"other-space"], "a dropped spare closes as a bar tab, so it leaves the recent tabs");
+        CHECK(![gDefaults.store[DPSparesKey] containsObject:@"left-space-spare"], "a dropped spare is no longer noted");
+
+        swA.appleScriptProfiles = [NSMutableArray arrayWithObject:profA];
+        swA.activeTab = pageA;
+        [profA.appleScriptTabs removeObject:leftSpare];
+        DPFakeTab *idleSpare = DPAddHiddenTab(winA, profA, @"idle-space-spare");
+        CHECK(DPParkSpare(DPMakeOverlay(winA, idleSpare, pageA)) && DPSpareIn(winA), "a second spare parks in its own space");
+        swA.appleScriptProfiles = [NSMutableArray arrayWithObjects:otherSpace, profA, nil];
+        swA.activeTab = otherSpaceTab;
+        winA.fakeResponder = webA;
+        gIdleSeconds = 10;
+        DPMakeSpare();
+        CHECK(!DPSpareIn(winA) || DPSpareIn(winA).openedTab != idleSpare, "the spare timer drops a spare left in another space");
+        CHECK(idleSpare.closed && !otherSpaceTab.closed, "the spare timer closes the left spare without touching the new space");
+        DPStopExpecting();
+        swA.appleScriptProfiles = [NSMutableArray arrayWithObject:profA];
+        swA.activeTab = pageA;
+
+        DPCommandBarSpare.on = NO;
+        DPCommandBarHideTab.on = YES;
+        DPCommandBarHideTab.unavailable = NO;
+        DPCommandBar.on = YES;
+        CHECK(!DPSparesOn(), "spares are off for the open-bar-tab regression");
+
+        DPFakeTab *leftOpen = DPMakeTab(@"left-open", @"");
+        [profA.appleScriptTabs addObject:leftOpen];
+        DPNoteOpenTab(@"left-open", YES);
+        CHECK([gDefaults.store[DPOpenTabsKey] containsObject:@"left-open"], "opening the bar notes its tab even with spares off");
+        DPNoteSpare(@"left-open", NO);
+        CHECK(![gDefaults.store[DPOpenTabsKey] containsObject:@"left-open"], "dismissing the bar clears the noted tab");
+
+        DPNoteOpenTab(@"left-open", YES);
+        swA.activeTab = pageA;
+        gIdleSeconds = 10;
+        DPCloseLeftBarTabs();
+        CHECK(leftOpen.closed, "launch cleanup closes the tab the bar left behind with spares off");
+        CHECK(![gDefaults.store[DPOpenTabsKey] containsObject:@"left-open"], "launch cleanup clears the noted tab");
+        [profA.appleScriptTabs removeObject:leftOpen];
+
+        DPFakeTab *onlyOpen = DPMakeTab(@"only-open", @"");
+        [profA.appleScriptTabs removeAllObjects];
+        [profA.appleScriptTabs addObject:onlyOpen];
+        swA.activeTab = onlyOpen;
+        DPNoteOpenTab(@"only-open", YES);
+        DPCloseLeftBarTabs();
+        CHECK(!onlyOpen.closed, "launch cleanup keeps a space's only tab");
+        CHECK(![gDefaults.store[DPOpenTabsKey] containsObject:@"only-open"], "launch cleanup forgets a tab it can't close");
+
+        DPCommandBarSpare.on = YES;
+        DPCommandBarHideTab.on = YES;
+        DPDropSpare(winA);
+        DPDropSpare(winB);
+        DPStopExpecting();
+        [profA.appleScriptTabs removeAllObjects];
+        [profA.appleScriptTabs addObject:pageA];
+        swA.activeTab = pageA;
+        swB.activeTab = pageB;
+        winA.fakeResponder = webA;
+        winB.fakeResponder = webB;
+        gIdleSeconds = 10;
+        gSendActionCalls = 0;
+        DPWanted = YES;
+        gKeyWindow = winA;
+        DPMakeSpare();
+        DPWanted = YES;
+        gKeyWindow = winB;
+        DPMakeSpare();
+        CHECK(gSendActionCalls == 2, "each window starts its own spare");
+        DPCommandBarOverlay *spareBarA = DPMakeOverlay(winA, DPMakeTab(@"made-A", @""), pageA);
+        DPParkIfSpare(spareBarA);
+        CHECK(spareBarA.hidden, "a spare made in one window still parks after another window starts one");
+        DPStopExpecting();
+        gKeyWindow = winA;
+
+        NSObject *fill = [NSObject new];
+        NSView *button = [NSView new], *background = [NSView new];
+        [button addSubview:background];
+        gLook = @[ fill, @3 ];
+        gStyled = background;
+        gStyle = 2;
+        gShape = 1;
+        CFIndex resting = CFGetRetainCount((__bridge CFTypeRef)fill);
+        @autoreleasepool { DPSelectButton(background, YES); }
+        CHECK(gStyle == (uintptr_t)(__bridge void *)fill && gShape == 3, "the New Tab button takes the selected look");
+        @autoreleasepool { DPSelectButton(background, NO); }
+        CHECK(gStyle == 2 && gShape == 1 && CFGetRetainCount((__bridge CFTypeRef)fill) == resting, "putting Dia's look back releases the colour once");
+        @autoreleasepool { DPSelectButton(background, YES); }
+        CFRelease((CFTypeRef)(void *)gStyle);
+        gStyle = 2;
+        @autoreleasepool { DPSelectButton(background, NO); }
+        CHECK(gStyle == 2 && CFGetRetainCount((__bridge CFTypeRef)fill) == resting, "a colour Dia already released when writing over the style isn't released again");
+        gStyled = nil;
+        gLook = nil;
 
         if (failures) return 1;
         puts("PASS: command bar spare guards, launch cleanup, and timer lifecycle");

@@ -17,8 +17,10 @@
 }
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)updateLayer {
-    self.layer.backgroundColor = NSColor.textBackgroundColor.CGColor;
-    self.layer.borderColor = NSColor.separatorColor.CGColor;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = NSColor.textBackgroundColor.CGColor;
+        self.layer.borderColor = NSColor.separatorColor.CGColor;
+    }];
 }
 @end
 
@@ -43,7 +45,7 @@ static NSTextView *DPLaunchFlagsEditor(NSFont *font, id<NSTextViewDelegate> dele
 }
 
 @interface DPLaunchFlagsRow : NSStackView <NSTextViewDelegate>
-@property (nonatomic) BOOL enabled;
+@property (nonatomic) BOOL enabled, edited;
 @property (nonatomic, strong) DPLaunchFlagsBox *box;
 @property (nonatomic, strong) NSTextView *textView;
 @property (nonatomic, strong) NSTextField *placeholder, *status;
@@ -105,7 +107,10 @@ static NSTextView *DPLaunchFlagsEditor(NSFont *font, id<NSTextViewDelegate> dele
     [self setViews:@[ label, _box, footer ] inGravity:NSStackViewGravityTop];
     [_box.widthAnchor constraintEqualToAnchor:self.widthAnchor].active = YES;
     [footer.widthAnchor constraintEqualToAnchor:self.widthAnchor].active = YES;
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadFromDefaults) name:DPPatchesDidChangeNotification object:nil];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(reloadFromDefaults) name:DPPatchesDidChangeNotification object:nil];
+    [center addObserver:self selector:@selector(flushEdits) name:NSApplicationWillTerminateNotification object:nil];
+    [center addObserver:self selector:@selector(windowWillClose:) name:NSWindowWillCloseNotification object:nil];
     [self reloadFromDefaults];
     return self;
 }
@@ -126,7 +131,7 @@ static NSTextView *DPLaunchFlagsEditor(NSFont *font, id<NSTextViewDelegate> dele
 
 - (void)reloadFromDefaults {
     NSString *saved = DPLaunchFlagsSavedText();
-    if (![_textView.string isEqualToString:saved]) _textView.string = saved;
+    if (!_edited && ![_textView.string isEqualToString:saved]) _textView.string = saved;
     [self refreshStatus];
 }
 
@@ -139,29 +144,49 @@ static NSTextView *DPLaunchFlagsEditor(NSFont *font, id<NSTextViewDelegate> dele
     NSArray<NSString *> *launched = DPLaunchFlagsLaunched();
     BOOL pending = _enabled && !unclosed && ![flags isEqual:launched];
 
+    NSString *message = @"One flag per line, or separated by spaces. Lines starting with # are ignored.";
+    NSColor *color = NSColor.secondaryLabelColor;
     if (unclosed) {
-        _status.stringValue = @"Unclosed quote.";
-        _status.textColor = NSColor.systemRedColor;
+        message = @"Unclosed quote.";
+        color = NSColor.systemRedColor;
     } else if (ignored.count) {
-        _status.stringValue = [NSString stringWithFormat:@"Ignored (must start with --): %@", [ignored componentsJoinedByString:@", "]];
-        _status.textColor = NSColor.systemRedColor;
+        message = [NSString stringWithFormat:@"Ignored (must start with --): %@", [ignored componentsJoinedByString:@", "]];
+        color = NSColor.systemRedColor;
     } else if (pending) {
-        _status.stringValue = @"Relaunch Dia to apply these flags.";
-        _status.textColor = NSColor.secondaryLabelColor;
+        message = @"Relaunch Dia to apply these flags.";
     } else if (_enabled && launched.count) {
-        _status.stringValue = @"Active in this session.";
-        _status.textColor = NSColor.secondaryLabelColor;
-    } else {
-        _status.stringValue = @"One flag per line, or separated by spaces. Lines starting with # are ignored.";
-        _status.textColor = NSColor.secondaryLabelColor;
+        message = @"Active in this session.";
     }
+    _status.stringValue = message;
+    _status.textColor = color;
     _relaunch.hidden = !pending;
     _relaunch.enabled = pending;
 }
 
-- (void)textDidChange:(NSNotification *)notification {
-    DPLaunchFlagsSaveText(_textView.string ?: @"");
+- (void)flushEdits {
+    if (!_enabled) return;
+    _edited = NO;
+    NSString *text = _textView.string ?: @"";
+    if (![text isEqualToString:DPLaunchFlagsSavedText()]) DPLaunchFlagsSaveText(text);
     [self refreshStatus];
+}
+
+- (void)windowWillClose:(NSNotification *)note {
+    if (note.object == self.window) [self flushEdits];
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    if (!newWindow) [self flushEdits];
+    [super viewWillMoveToWindow:newWindow];
+}
+
+- (void)textDidChange:(NSNotification *)notification {
+    _edited = YES;
+    [self refreshStatus];
+}
+
+- (void)textDidEndEditing:(NSNotification *)notification {
+    [self flushEdits];
 }
 
 - (BOOL)textView:(NSTextView *)textView doCommandBySelector:(SEL)command {
@@ -170,7 +195,11 @@ static NSTextView *DPLaunchFlagsEditor(NSFont *font, id<NSTextViewDelegate> dele
     return NO;
 }
 
-- (void)relaunchDia:(id)sender { DPHandOffAndQuit(@[ @"apply" ]); }
+- (void)relaunchDia:(id)sender {
+    [self.window endEditingFor:nil];
+    [self flushEdits];
+    DPHandOffAndQuit(@[ @"apply" ]);
+}
 
 @end
 

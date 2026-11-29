@@ -1,5 +1,3 @@
-use std::fmt::Write;
-
 use anyhow::Result;
 
 use crate::{
@@ -7,6 +5,7 @@ use crate::{
     env::Env,
     manifest::Manifest,
     prefs::Prefs,
+    tweaks::on_off,
     ui::{self, Spinner, Ui},
 };
 
@@ -27,7 +26,7 @@ pub fn show(env: &Env, ui: &Ui) -> Result<()> {
 }
 
 fn report(env: &Env, spinner: &Spinner) -> Result<Vec<String>> {
-    let manifest = Manifest::load(&env.manifest())?;
+    let manifest = Manifest::load_with_local(env)?;
     let status = Diapatch::find(env)?.status(spinner)?;
     let none = || "none".to_string();
 
@@ -36,9 +35,11 @@ fn report(env: &Env, spinner: &Spinner) -> Result<Vec<String>> {
         Some(version) => format!("{version}, not patched"),
         None => format!("not installed at {}", env.app.display()),
     };
-    let staged = status.staged.as_ref().map_or_else(none, |version| {
-        format!("{version}, installs when Dia quits")
-    });
+    let staged = match &status.staged {
+        Some(version) => format!("{version}, installs when Dia quits"),
+        None if env.staged().exists() => "incomplete — run `diatweaks update`".into(),
+        None => none(),
+    };
     let latest = match &status.feed {
         Some(version) => format!("{version} on the {} channel", status.channel),
         None => "couldn't check (are you online?)".into(),
@@ -56,7 +57,10 @@ fn report(env: &Env, spinner: &Spinner) -> Result<Vec<String>> {
         format!("Staged     {staged}"),
         format!("Latest     {latest}"),
         format!("Safe mode  {safe_mode}"),
-        format!("DiaTweaks  {}", COMMIT.get(..7).unwrap_or(COMMIT)),
+        format!(
+            "DiaTweaks  {}",
+            tweaks_version(status.release.as_deref(), COMMIT)
+        ),
     ];
     if paused {
         lines.push("Paused     yes: every tweak is off and keeps its settings; run `diatweaks resume` to turn them back on".into());
@@ -68,30 +72,41 @@ fn report(env: &Env, spinner: &Spinner) -> Result<Vec<String>> {
     });
 
     let state = manifest.state(&Prefs::new(&env.domain));
-    for (index, patch) in manifest.patches.iter().enumerate() {
-        let mut line = format!(
+    for (index, &on) in state.iter().enumerate() {
+        lines.push(format!(
             "  {:<4} {}",
-            if state[index] { "on" } else { "off" },
-            patch.title
-        );
-        if let Some(required) = manifest
-            .requirement(index)
-            .filter(|&required| state[index] && !state[required])
-        {
-            let _ = write!(
-                line,
-                " (does nothing while {} is off)",
-                manifest.title(required)
-            );
-        }
-        if let Some(disabler) = manifest.hidden_by(index, &state) {
-            let _ = write!(
-                line,
-                " (no difference while {} is on)",
-                manifest.title(disabler)
-            );
-        }
-        lines.push(line);
+            on_off(on),
+            manifest.label(index, &state)
+        ));
     }
     Ok(lines)
+}
+
+fn tweaks_version(release: Option<&str>, commit: &str) -> String {
+    let short = commit.get(..7).unwrap_or(commit);
+    match release.map(|tag| tag.trim().trim_start_matches('v')) {
+        Some(version) if !version.is_empty() => format!("{version} ({short})"),
+        _ => short.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "abc1234def5678abc1234def5678abc1234def56";
+
+    #[test]
+    fn release_builds_show_their_version_and_commit() {
+        assert_eq!(tweaks_version(Some("v1.2.0"), SHA), "1.2.0 (abc1234)");
+        assert_eq!(tweaks_version(Some("1.2.0"), SHA), "1.2.0 (abc1234)");
+    }
+
+    #[test]
+    fn dev_builds_show_only_the_commit() {
+        assert_eq!(tweaks_version(None, SHA), "abc1234");
+        assert_eq!(tweaks_version(Some(""), SHA), "abc1234");
+        assert_eq!(tweaks_version(Some("v"), SHA), "abc1234");
+        assert_eq!(tweaks_version(None, "unknown"), "unknown");
+    }
 }

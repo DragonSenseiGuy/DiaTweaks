@@ -2,32 +2,29 @@
 #import "Patches/TurnOffAI/TurnOffAI.h"
 #import <objc/message.h>
 
-static Class DPDialogPanelClass;
-static Class DPDialogButtonClass;
-static Class DPDialogPanelVCClass;
-static Class DPDialogPanelWCClass;
-static char DPDismissedKey;
+static Class DPDialogPanelClass, DPDialogButtonClass, DPDialogPanelVCClass, DPDialogPanelWCClass;
+static char DPDismissedKey, DPHandledKey, DPDeclineButtonKey;
+static NSMapTable<NSView *, NSView *> *DPHiddenAtLoad;  // Each prompt hidden in viewDidLoad, with the overlay holding it.
 
 static BOOL DPSuppressConnectPrompts(void) {
     return DPHideConnectAppPrompts.on || DPTurnOffAI.on;
 }
 
+static NSString *DPTrimmed(NSString *text) {
+    return [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
 static BOOL DPIsConnectTitle(NSString *raw) {
     if (![raw isKindOfClass:NSString.class]) return NO;
-    NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (![text hasSuffix:@" to Dia?"]) return NO;
-    NSUInteger prefixLen = [text hasPrefix:@"Connect "] ? 8 : [text hasPrefix:@"Reconnect "] ? 10 : 0;
-    if (!prefixLen || text.length <= prefixLen + 8) return NO;
-    NSString *app = [[text substringWithRange:NSMakeRange(prefixLen, text.length - prefixLen - 8)]
-        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    return app.length > 0;
+    NSString *text = DPTrimmed(raw);
+    NSUInteger prefix = [text hasPrefix:@"Connect "] ? 8 : [text hasPrefix:@"Reconnect "] ? 10 : 0;
+    if (!prefix || ![text hasSuffix:@" to Dia?"] || text.length <= prefix + 8) return NO;
+    return DPTrimmed([text substringWithRange:NSMakeRange(prefix, text.length - prefix - 8)]).length > 0;
 }
 
 static BOOL DPIsDeclineTitle(NSString *raw) {
     if (![raw isKindOfClass:NSString.class]) return NO;
-    NSString *text = [[raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
-        stringByReplacingOccurrencesOfString:@"\u2019" withString:@"'"];
-    NSString *lower = text.lowercaseString;
+    NSString *lower = [DPTrimmed(raw) stringByReplacingOccurrencesOfString:@"\u2019" withString:@"'"].lowercaseString;
     return [lower hasPrefix:@"don't connect"] || [lower isEqualToString:@"not now"];
 }
 
@@ -38,23 +35,51 @@ static BOOL DPIsConnectAppPrompt(NSView *panel) {
     }) != nil;
 }
 
+// The Ask-on-Page and New Tab single-app upsells are bars, not dialogs: "Bring the full context from <App> into Dia".
+BOOL DPIsSingleAppUpsellBar(NSView *view) {
+    if (!DPIsKind(view, DPDiaAppsUpsellBar)) return NO;
+    return DPFindView(view, ^BOOL(NSView *sub) {
+        if (![sub isKindOfClass:NSTextField.class] || sub.hidden) return NO;
+        NSString *text = ((NSTextField *)sub).stringValue;
+        return [text hasPrefix:@"Bring the full context from "] && [text hasSuffix:@" into Dia"];
+    }) != nil;
+}
+
 static NSButton *DPDeclineButtonIn(NSView *panel) {
     if (!panel) return nil;
     return (NSButton *)DPFindView(panel, ^BOOL(NSView *view) {
-        if (![view isKindOfClass:NSButton.class]) return NO;
-        if (DPDialogButtonClass && ![view isKindOfClass:DPDialogButtonClass]) return NO;
+        if (![view isKindOfClass:NSButton.class] || (DPDialogButtonClass && ![view isKindOfClass:DPDialogButtonClass])) return NO;
         NSButton *button = (NSButton *)view;
-        return button.target == panel && button.action == @selector(handleButton:) && button.tag != 0 && DPIsDeclineTitle(button.title);
+        return button.target == panel && button.action == @selector(handleButton:) && DPIsDeclineTitle(button.title);
     });
 }
 
 static NSView *DPConnectPromptIn(NSView *root, NSButton **declineOut) {
-    NSView *panel = DPFindView(root, ^BOOL(NSView *view) { return DPIsConnectAppPrompt(view); });
-    if (!panel) return nil;
-    NSButton *decline = DPDeclineButtonIn(panel);
-    if (!decline) return nil;
-    if (declineOut) *declineOut = decline;
+    __block NSButton *matchedDecline = nil;
+    NSView *panel = DPFindView(root, ^BOOL(NSView *view) {
+        matchedDecline = DPIsConnectAppPrompt(view) ? DPDeclineButtonIn(view) : nil;
+        return matchedDecline != nil;
+    });
+    if (panel && declineOut) *declineOut = matchedDecline;
     return panel;
+}
+
+// A weak table's count never drops as its entries die, so the table is dropped once no prompt in it is left.
+static void DPRestoreHiddenAtLoadIn(NSView *root) {
+    if (!root || !DPHiddenAtLoad) return;
+    NSArray<NSView *> *panels = DPHiddenAtLoad.keyEnumerator.allObjects;
+    NSUInteger left = panels.count;
+    for (NSView *view in panels) {
+        if (![view isDescendantOf:root]) continue;
+        NSView *host = [DPHiddenAtLoad objectForKey:view];
+        [DPHiddenAtLoad removeObjectForKey:view];
+        left--;
+        if (![DPGet(view, &DPDismissedKey) boolValue]) {
+            host.hidden = NO;
+            view.hidden = NO;
+        }
+    }
+    if (!left) DPHiddenAtLoad = nil;
 }
 
 static void DPHidePromptWindow(NSWindow *window, NSView *panel) {
@@ -65,48 +90,64 @@ static void DPHidePromptWindow(NSWindow *window, NSView *panel) {
 }
 
 static void DPHideOverlayHost(NSView *panel) {
-    if (DPDialogPanelVCClass) {
-        for (NSView *up = panel.superview; up; up = up.superview) {
-            if ([up.nextResponder isKindOfClass:DPDialogPanelVCClass]) {
-                up.hidden = YES;
-                break;
-            }
+    for (NSView *up = DPDialogPanelVCClass ? panel.superview : nil; up; up = up.superview)
+        if ([up.nextResponder isKindOfClass:DPDialogPanelVCClass]) {
+            up.hidden = YES;
+            break;
         }
-    }
     panel.hidden = YES;
 }
 
 // Route through Dia's own decline button so Swift continuations and cooldown state clean up without connecting.
 static void DPScheduleDecline(NSView *panel, NSButton *decline) {
-    if (!panel || !decline || [DPGet(panel, &DPDismissedKey) boolValue]) return;
+    if (!panel || !decline || [DPGet(panel, &DPDismissedKey) boolValue] || [DPGet(panel, &DPHandledKey) boolValue]) return;
     DPSet(panel, &DPDismissedKey, @YES);
+    DPSet(panel, &DPDeclineButtonKey, decline);
     __weak NSView *weakPanel = panel;
     __weak NSButton *weakDecline = decline;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSView *p = weakPanel;
         NSButton *b = weakDecline;
-        if (!p || !b || (!p.window && !p.superview)) return;
+        if (!p || !b || [DPGet(p, &DPHandledKey) boolValue] || (!p.window && !p.superview)) return;
         if (b.target != p || b.action != @selector(handleButton:) || ![p respondsToSelector:@selector(handleButton:)]) return;
         ((void (*)(id, SEL, id))objc_msgSend)(p, @selector(handleButton:), b);
     });
 }
 
-static void DPWindow_beginSheet(NSWindow *self, SEL _cmd, NSWindow *sheet, void (^handler)(NSModalResponse)) {
-    if (DPSuppressConnectPrompts() && sheet) {
-        NSButton *decline = nil;
-        NSView *panel = DPConnectPromptIn(sheet.contentView, &decline);
-        if (panel) {
-            DPHidePromptWindow(sheet, panel);
-            DPCallOriginal(DPWindow_beginSheet, self, sheet, handler);
-            DPScheduleDecline(panel, decline);
-            return;
-        }
+// A hotkey (Return on a hidden sheet) must not accept a suppressed prompt, and Dia must hear the decline once.
+static void DPDialogPanel_handleButton(NSView *self, SEL _cmd, id sender) {
+    BOOL suppressed = [DPGet(self, &DPDismissedKey) boolValue];
+    if (suppressed) {
+        if ([DPGet(self, &DPHandledKey) boolValue]) return;
+        id expected = DPGet(self, &DPDeclineButtonKey);
+        if (expected && sender != expected) return;
+        DPSet(self, &DPHandledKey, @YES);
+        DPSet(self, &DPDeclineButtonKey, nil);
+        DPCallOriginal(DPDialogPanel_handleButton, self, sender);
+        return;
     }
+    if (DPSuppressConnectPrompts() && DPIsConnectAppPrompt(self)) DPSet(self, &DPHandledKey, @YES);
+    DPCallOriginal(DPDialogPanel_handleButton, self, sender);
+}
+
+static void DPWindow_beginSheet(NSWindow *self, SEL _cmd, NSWindow *sheet, void (^handler)(NSModalResponse)) {
+    NSButton *decline = nil;
+    NSView *panel = nil;
+    if (sheet) {
+        if (DPSuppressConnectPrompts()) panel = DPConnectPromptIn(sheet.contentView, &decline);
+        else DPRestoreHiddenAtLoadIn(sheet.contentView);
+    }
+    if (panel) DPHidePromptWindow(sheet, panel);
     DPCallOriginal(DPWindow_beginSheet, self, sheet, handler);
+    if (panel) DPScheduleDecline(panel, decline);
 }
 
 static BOOL DPSuppressPanelWindow(NSWindow *window) {
-    if (!DPSuppressConnectPrompts() || !DPDialogPanelWCClass) return NO;
+    if (!DPSuppressConnectPrompts()) {
+        DPRestoreHiddenAtLoadIn(window.contentView);
+        return NO;
+    }
+    if (!DPDialogPanelWCClass) return NO;
     if (![window.windowController isKindOfClass:DPDialogPanelWCClass]) return NO;
     NSButton *decline = nil;
     NSView *panel = DPConnectPromptIn(window.contentView, &decline);
@@ -132,13 +173,19 @@ static void DPDialogPanelVC_viewDidLoad(NSViewController *self, SEL _cmd) {
     NSButton *decline = nil;
     NSView *panel = DPConnectPromptIn(self.view, &decline);
     if (!panel) return;
+    if (!DPHiddenAtLoad) DPHiddenAtLoad = [NSMapTable weakToWeakObjectsMapTable];
+    [DPHiddenAtLoad setObject:self.view forKey:panel];
     self.view.hidden = YES;
     panel.hidden = YES;
 }
 
 static void DPDialogPanel_viewDidMoveToWindow(NSView *self, SEL _cmd) {
     DPCallOriginal(DPDialogPanel_viewDidMoveToWindow, self);
-    if (!self.window || !DPSuppressConnectPrompts()) return;
+    if (!self.window) return;
+    if (!DPSuppressConnectPrompts()) {
+        DPRestoreHiddenAtLoadIn(self);
+        return;
+    }
     if (DPDialogPanelWCClass && [self.window.windowController isKindOfClass:DPDialogPanelWCClass]) return;
     if (!DPIsConnectAppPrompt(self)) return;
     NSButton *decline = DPDeclineButtonIn(self);
@@ -177,9 +224,12 @@ static void DPInstallHideConnectAppPrompts(void) {
     DPHookClass(NSWindow.class, @selector(orderFront:), (IMP)DPWindow_orderFront);
     DPHook(DPDiaDialogPanelVC, @selector(viewDidLoad), (IMP)DPDialogPanelVC_viewDidLoad);
     DPHook(DPDiaDialogPanel, @selector(viewDidMoveToWindow), (IMP)DPDialogPanel_viewDidMoveToWindow);
+    DPHook(DPDiaDialogPanel, @selector(handleButton:), (IMP)DPDialogPanel_handleButton);
+    DPHostHides(DPDiaAppsUpsellBar);
 }
 
 static void DPApplyHideConnectAppPrompts(DPPatch *patch) {
+    DPApplyHides(patch);
     if (DPSuppressConnectPrompts()) DPDismissConnectAppPrompts();
 }
 
@@ -187,12 +237,14 @@ DP_PATCH(DPHideConnectAppPrompts) {
     .key = @"hideConnectAppPrompts",
     .order = 220,
     .title = @"Hide Connect App Prompt",
-    .detail = @"Stop the “Connect to Dia?” prompts that ask to link logged-in apps for Chat. You can still connect apps from Dia’s Apps settings.",
+    .detail = @"Stop the “Connect to Dia?” prompts and app upsell bars that ask to link logged-in apps for Chat. You can still connect apps from Dia’s Apps settings.",
     .symbol = @"app.connected.to.app.below.fill link.circle.fill",
     .tint = @"systemPurpleColor",
     .section = @"AI",
+    .group = @"aiPrompts",
     .coveredBy = @"turnOffAI",
     .classes = DPClasses(DPDiaDialogPanel, DPDiaDialogButton, DPDiaDialogPanelVC, DPDiaDialogPanelWC),
+    .hides = DPIsSingleAppUpsellBar,
     .install = DPInstallHideConnectAppPrompts,
     .apply = DPApplyHideConnectAppPrompts,
 };

@@ -16,16 +16,23 @@ void DPOnQuit(void (^block)(void)) { DPQuit = [block copy]; }
 
 #import "SafeMode/SafeMode.m"
 
+extern const struct mach_header_64 _mh_execute_header;
+
 static void child(const char *support, const char *home) {
     @autoreleasepool {
         NSURL *reports = [NSURL fileURLWithPath:@(home)];
         class_replaceMethod(NSFileManager.class, @selector(homeDirectoryForCurrentUser), imp_implementationWithBlock(^NSURL *(id self) { return reports; }), "@@:");
         DPTestDylib = [[@(support) stringByAppendingPathComponent:@"DiaPatches.dylib"] fileSystemRepresentation];
+        // Keep DPLocalFolderHasTweaks off the real local folder, which would change the crash path.
+        setenv("DIAPATCH_HOME", support, 1);
         DPBeginLaunch();
         printf("level %ld paused %d\n", (long)DPSafeMode, DPPaused);
         fflush(stdout);
         char command[16] = "";
-        if (fgets(command, sizeof command, stdin) && !strncmp(command, "quit", 4)) DPQuit();
+        if (fgets(command, sizeof command, stdin)) {
+            if (!strncmp(command, "quit", 4)) DPQuit();
+            else if (!strncmp(command, "pause", 5)) DPSetPaused(YES);
+        }
         printf("done\n");
         fflush(stdout);
         _exit(0);
@@ -54,12 +61,12 @@ static void child(const char *support, const char *home) {
 static NSString *support, *home;
 static int failures;
 
-static DPLaunch *launch(void) {
+static DPLaunch *launchWithArgs(NSArray<NSString *> *extra) {
     DPLaunch *launch = [DPLaunch new];
     NSPipe *in = [NSPipe pipe], *out = [NSPipe pipe];
     launch.task = [NSTask new];
     launch.task.executableURL = [NSURL fileURLWithPath:NSBundle.mainBundle.executablePath];
-    launch.task.arguments = @[ @"child", support, home ];
+    launch.task.arguments = [@[ @"child", support, home ] arrayByAddingObjectsFromArray:extra];
     launch.task.standardInput = in;
     launch.task.standardOutput = out;
     launch.input = in.fileHandleForWriting;
@@ -70,6 +77,8 @@ static DPLaunch *launch(void) {
     launch.paused = [line containsString:@"paused 1"];
     return launch;
 }
+
+static DPLaunch *launch(void) { return launchWithArgs(@[]); }
 
 static NSDictionary *state(void) { return [NSDictionary dictionaryWithContentsOfFile:[support stringByAppendingPathComponent:@"safe-mode.plist"]]; }
 
@@ -88,7 +97,7 @@ static void leaveCrashed(DPLaunch *launch) {
 }
 
 int main(int argc, const char *argv[]) {
-    if (argc == 4 && !strcmp(argv[1], "child")) child(argv[2], argv[3]);
+    if (argc >= 4 && !strcmp(argv[1], "child")) child(argv[2], argv[3]);
     @autoreleasepool {
         NSString *temporary = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
         support = [temporary stringByAppendingPathComponent:@"support"];
@@ -126,7 +135,6 @@ int main(int argc, const char *argv[]) {
         expect(!resumed.paused, @"removing the pause file resumes");
         [resumed end:@"quit"];
 
-        // A crash while paused must not be counted when the next launch resumes unpaused.
         [NSData.data writeToFile:pause atomically:YES];
         DPLaunch *pausedCrash = launch();
         leaveCrashed(pausedCrash);
@@ -136,7 +144,6 @@ int main(int argc, const char *argv[]) {
                @"a crash while paused is not counted on the next unpaused launch");
         [afterPausedCrash end:@"quit"];
 
-        // A clean paused launch must neither erase a prior unpaused crash nor step down level 2.
         DPLaunch *unpausedCrash = launch();
         leaveCrashed(unpausedCrash);
         [NSData.data writeToFile:pause atomically:YES];
@@ -157,6 +164,75 @@ int main(int argc, const char *argv[]) {
         expect(pausedL2.level == 2, @"paused launch preserves level 2");
         [pausedL2 end:@"quit"];
         expect([state()[@"level"] integerValue] == 2, @"a clean paused launch does not step down level 2");
+        [NSFileManager.defaultManager removeItemAtPath:pause error:nil];
+
+        [NSFileManager.defaultManager removeItemAtPath:[support stringByAppendingPathComponent:@"safe-mode.plist"] error:nil];
+        DPLaunch *browser = launch();
+        pid_t browserPid = browser.task.processIdentifier;
+        for (NSString *flag in @[ @"--type=renderer", @"--type=gpu-process", @"--type=utility", @"--utility-sub-type=network.mojom.NetworkService" ]) {
+            DPLaunch *helper = launchWithArgs(@[ flag ]);
+            expect(helper.level == 0, [NSString stringWithFormat:@"child %@ leaves DPSafeMode at 0", flag]);
+            leaveCrashed(helper);
+        }
+        expect([state()[@"pid"] intValue] == browserPid && [state()[@"crashes"] integerValue] == 0 && [state()[@"level"] integerValue] == 0,
+               @"crashed Chromium child processes never overwrite browser pid or increment SafeMode crashes");
+        [browser end:@"quit"];
+        expect(![state()[@"launching"] boolValue], @"browser still clears launching marker cleanly after child helper exits");
+
+        NSMutableDictionary *corrupt = [state() mutableCopy];
+        corrupt[@"launching"] = @YES;
+        corrupt[@"launched"] = @"not-a-date";
+        corrupt[@"pid"] = @"not-a-pid";
+        corrupt[@"level"] = @(-5);
+        [corrupt writeToFile:[support stringByAppendingPathComponent:@"safe-mode.plist"] atomically:YES];
+        DPLaunch *afterCorrupt = launch();
+        expect(afterCorrupt.level == 0, @"corrupt negative level and non-NSDate launched handled cleanly without crashing");
+        [afterCorrupt end:@"quit"];
+
+        DPLaunch *compactCrash = launch();
+        [compactCrash end:@"crash"];
+        NSString *folder = [home stringByAppendingPathComponent:@"Library/Logs/DiagnosticReports"];
+        [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *compactReport = [NSString stringWithFormat:@"%@-compact-%d.ips", NSProcessInfo.processInfo.processName, compactCrash.task.processIdentifier];
+        [[NSString stringWithFormat:@"{\"pid\":%d,\"other\":1}\n", compactCrash.task.processIdentifier]
+            writeToFile:[folder stringByAppendingPathComponent:compactReport] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        DPLaunch *afterCompact = launch();
+        expect([state()[@"crashes"] integerValue] == 1, @"compact .ips pid format is counted as a crash");
+        [afterCompact end:@"quit"];
+
+        NSString *stateFile = [support stringByAppendingPathComponent:@"safe-mode.plist"];
+        NSString *build = DPBuildUUID(&_mh_execute_header);
+        NSString *bigReport = [NSString stringWithFormat:@"%@-big-%d.ips", NSProcessInfo.processInfo.processName, getpid()];
+        DPLaunch *bigCrash = launch();
+        [bigCrash end:@"crash"];
+        NSMutableString *big = [NSMutableString stringWithFormat:@"{\n  \"pid\" : %d,\n", bigCrash.task.processIdentifier];
+        for (int i = 0; i < 4096; i++) [big appendString:@"  \"padding\" : \"0123456789012345678901234567890123456789\",\n"];
+        [big writeToFile:[folder stringByAppendingPathComponent:bigReport] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        DPLaunch *afterBig = launch();
+        expect([state()[@"crashes"] integerValue] == 1, @"a crash report larger than the part we read still counts by its pid");
+        [afterBig end:@"quit"];
+
+        NSDictionary *wrongTypes = @{ @"build" : build, @"level" : @[ @1 ], @"crashes" : @{}, @"launching" : @"yes", @"pid" : @[ @1 ], @"launched" : @5, @"steppedDown" : @[], @"localOff" : @"x" };
+        NSArray<NSData *> *broken = @[
+            NSData.data,
+            [@"<?xml version=\"1.0\"?><plist version=\"1.0\"><array><string>x</string></array></plist>" dataUsingEncoding:NSUTF8StringEncoding],
+            [NSData dataWithBytes:"\x00\xff\xfe not a plist \x80" length:sizeof "\x00\xff\xfe not a plist \x80" - 1],
+            [NSPropertyListSerialization dataWithPropertyList:wrongTypes format:NSPropertyListXMLFormat_v1_0 options:0 error:nil],
+        ];
+        for (NSData *bytes in broken) {
+            [bytes writeToFile:stateFile atomically:YES];
+            DPLaunch *afterBroken = launch();
+            expect(afterBroken.level == 0 && [state()[@"launching"] boolValue], @"an unreadable or mistyped safe-mode.plist starts a fresh one");
+            [afterBroken end:@"quit"];
+            expect([state() isKindOfClass:NSDictionary.class] && ![state()[@"launching"] boolValue] && [state()[@"build"] isEqual:build], @"the fresh safe-mode.plist is a valid dictionary again");
+        }
+
+        [NSFileManager.defaultManager removeItemAtPath:support error:nil];
+        DPLaunch *noFolder = launch();
+        expect([state()[@"launching"] boolValue], @"a launch recreates a missing DiaPatches folder to write its marker");
+        [NSFileManager.defaultManager removeItemAtPath:support error:nil];
+        [noFolder end:@"pause"];
+        expect([NSFileManager.defaultManager fileExistsAtPath:pause], @"pausing recreates a missing DiaPatches folder to write the pause file");
         [NSFileManager.defaultManager removeItemAtPath:pause error:nil];
 
         [NSFileManager.defaultManager removeItemAtPath:temporary error:nil];

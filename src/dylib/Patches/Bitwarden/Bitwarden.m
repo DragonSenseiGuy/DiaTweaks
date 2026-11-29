@@ -20,51 +20,45 @@ static NSString *DPProxyPath(void) {
 }
 #endif
 
-static NSError *gWriteError;
-static NSString *gWritePath;
+static NSError *DPBitwardenWriteError;
+static NSString *DPBitwardenWritePath;
+
+static void DPRemoveOwnHostFiles(NSString *keptFolder) {
+    for (NSString *dir in DPHostFolders()) {
+        if ([dir isEqual:keptFolder]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:kHostFile];
+        if ([DPHostAt(path)[@"description"] isEqual:kDescription]) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    }
+}
 
 static void DPRegisterHost(BOOL on) {
-    NSFileManager *files = NSFileManager.defaultManager;
-    gWriteError = nil;
-    gWritePath = nil;
-    if (!on) {
-        for (NSString *dir in DPHostFolders()) {
-            NSString *path = [dir stringByAppendingPathComponent:kHostFile];
-            if ([files fileExistsAtPath:path] && [DPHostAt(path)[@"description"] isEqual:kDescription])
-                [files removeItemAtPath:path error:nil];
-        }
-        return;
-    }
+    DPBitwardenWriteError = nil;
+    DPBitwardenWritePath = nil;
+    if (!on) return DPRemoveOwnHostFiles(nil);
     NSString *proxy = DPProxyPath();
     if (!proxy) return;
     NSError *error = nil;
     NSString *hostFolder = DPHostFolder(YES, &error);
     if (!hostFolder) {
-        gWriteError = error;
-        gWritePath = [DPHostFolders().lastObject stringByAppendingPathComponent:kHostFile];
+        DPBitwardenWriteError = error;
+        DPBitwardenWritePath = [DPHostFolders().lastObject stringByAppendingPathComponent:kHostFile];
         return;
     }
     NSString *path = [hostFolder stringByAppendingPathComponent:kHostFile];
-    BOOL ours = [DPHostAt(path)[@"description"] isEqual:kDescription];
-    if ([files fileExistsAtPath:path] && !ours) return;
+    if ([NSFileManager.defaultManager fileExistsAtPath:path] && ![DPHostAt(path)[@"description"] isEqual:kDescription]) return;
     NSDictionary *manifest = @{ @"name" : kHost, @"description" : kDescription, @"path" : proxy, @"type" : @"stdio", @"allowed_origins" : @[ kExtension ] };
     if (![[NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:nil] writeToFile:path options:NSDataWritingAtomic error:&error]) {
-        gWriteError = error;
-        gWritePath = path;
+        DPBitwardenWriteError = error;
+        DPBitwardenWritePath = path;
         return;
     }
-    for (NSString *dir in DPHostFolders()) {
-        if ([dir isEqualToString:hostFolder]) continue;
-        NSString *stale = [dir stringByAppendingPathComponent:kHostFile];
-        if ([files fileExistsAtPath:stale] && [DPHostAt(stale)[@"description"] isEqual:kDescription])
-            [files removeItemAtPath:stale error:nil];
-    }
+    DPRemoveOwnHostFiles(hostFolder);
 }
 
 static NSString *DPBitwardenProblem(DPPatch *patch) {
     NSString *path = [DPHostFolder(NO, nil) stringByAppendingPathComponent:kHostFile];
     if (!DPProxyPath()) return DPTesting ? nil : @"The Bitwarden desktop app isn’t installed. Install it, then try again.";
-    if (gWriteError) return DPWriteProblem(gWritePath ?: path, gWriteError);
+    if (DPBitwardenWriteError) return DPWriteProblem(DPBitwardenWritePath ?: path, DPBitwardenWriteError);
     NSDictionary *host = DPHostAt(path);
     if (![host[@"name"] isEqual:kHost]) return [NSString stringWithFormat:@"%@ isn’t a valid host file.", path];
     if (![host[@"path"] isKindOfClass:NSString.class] || ![NSFileManager.defaultManager isExecutableFileAtPath:host[@"path"]])
@@ -80,10 +74,11 @@ DP_PATCH(DPBitwarden) {
     .key = @"bitwarden",
     .order = 103,
     .title = @"Allow Bitwarden",
-    .detail = @"Unlock the Bitwarden extension with the Bitwarden app, such as with Touch ID. Bitwarden only sets this up for browsers it knows, so this adds the file Dia reads when it’s missing, and takes away only that file. Experimental.",
+    .detail = @"Unlock the Bitwarden extension with the Bitwarden app, such as with Touch ID. Bitwarden only sets this up for browsers it knows, so this adds the file Dia reads when it’s missing, and takes away only that file.",
     .symbol = @"shield.lefthalf.filled",
     .tint = @"systemGreenColor",
     .section = @"Passwords",
+    .group = @"passwordManagers",
     .install = DPInstallBitwarden,
     .apply = DPApplyBitwarden,
     .ready = DPBitwardenProblem,

@@ -1,32 +1,45 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <pthread.h>
-#import <spawn.h>
 #import <sys/file.h>
 #import <sys/wait.h>
 #import "LaunchServices.h"
 #import "Passkeys.h"
-
-extern char **environ;
-int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attrs, int disclaim);  // private: macOS asks about the copy, not Dia
+#import "Disclaim.h"
 
 static const int kSheetWidth = 480, kSheetHeight = 300;
 static const uint32_t kMaxMessageLength = 1024 * 1024;
 static const NSUInteger kMaxHelperMessageLength = 16 * 1024 * 1024;
 
 static FILE *gFromHelper, *gToHelper;
+static pthread_mutex_t gHelperLock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic pid_t gHelper;
 static _Atomic int gCancelled;
+
+static NSDictionary *asDictionary(id value) { return [value isKindOfClass:NSDictionary.class] ? value : nil; }
+static NSArray *asArray(id value) { return [value isKindOfClass:NSArray.class] ? value : nil; }
+static NSString *asString(id value) { return [value isKindOfClass:NSString.class] ? value : nil; }
 
 static NSDictionary *readFromHelper(void) {
     if (!gFromHelper) return nil;
     NSMutableData *data = [NSMutableData data];
-    for (int c; (c = fgetc(gFromHelper)) != 0;) {
-        if (c == EOF || data.length >= kMaxHelperMessageLength) return nil;
-        [data appendBytes:&(char){ c } length:1];
+    char chunk[16 * 1024];
+    size_t used = 0;
+    for (;;) {
+        int c = getc_unlocked(gFromHelper);
+        if (c == EOF) {
+            if (!ferror(gFromHelper) || errno != EINTR) return nil;
+            clearerr(gFromHelper);
+            continue;
+        }
+        if (c) chunk[used++] = (char)c;
+        if (c && used < sizeof chunk) continue;
+        if (data.length + used > kMaxHelperMessageLength) return nil;
+        [data appendBytes:chunk length:used];
+        used = 0;
+        if (!c) break;
     }
-    id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    return [object isKindOfClass:NSDictionary.class] ? object : nil;
+    return asDictionary([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
 }
 
 static int writeCDP(NSString *method, NSDictionary *params, NSString *session) {
@@ -62,9 +75,7 @@ static id evaluateWithEvents(NSString *session, NSString *expression, void (^onE
     if (!expression) return nil;
     NSDictionary *params = @{ @"expression" : expression, @"awaitPromise" : @YES, @"returnByValue" : @YES, @"userGesture" : @YES };
     NSDictionary *reply = sendWithEvents(@"Runtime.evaluate", params, session, onEvent);
-    NSDictionary *outer = [reply[@"result"] isKindOfClass:NSDictionary.class] ? reply[@"result"] : nil;
-    NSDictionary *inner = [outer[@"result"] isKindOfClass:NSDictionary.class] ? outer[@"result"] : nil;
-    return inner[@"value"];
+    return asDictionary(asDictionary(reply[@"result"])[@"result"])[@"value"];
 }
 
 static id evaluate(NSString *session, NSString *expression) {
@@ -76,17 +87,14 @@ static NSDictionary *readMessageFrom(FILE *stream) {
     if (!stream || fread(&length, sizeof length, 1, stream) != 1 || !length || length > kMaxMessageLength) return nil;
     NSMutableData *data = [NSMutableData dataWithLength:length];
     if (!data || fread(data.mutableBytes, 1, length, stream) != length) return nil;
-    id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    return [object isKindOfClass:NSDictionary.class] ? object : nil;
+    return asDictionary([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
 }
-
-static NSDictionary *readMessage(void) { return readMessageFrom(stdin); }
 
 static BOOL validRequest(NSDictionary *request) {
     if (![request isKindOfClass:NSDictionary.class]) return NO;
-    id kind = request[@"kind"], origin = request[@"origin"], options = request[@"options"];
+    id kind = request[@"kind"], options = request[@"options"];
     return ([kind isEqual:@"create"] || [kind isEqual:@"get"])
-        && [origin isKindOfClass:NSString.class] && [origin length] > 0
+        && [asString(request[@"origin"]) length] > 0
         && [options isKindOfClass:NSDictionary.class]
         && [NSJSONSerialization isValidJSONObject:options];
 }
@@ -103,16 +111,29 @@ static void writeMessage(NSDictionary *message) {
 
 static NSDictionary *failure(NSString *message) { return @{ @"error" : @{ @"name" : @"NotAllowedError", @"message" : message } }; }
 
+static int bail(NSString *message, int status) {
+    writeMessage(failure(message));
+    return status;
+}
+
 // The extension holds our stdin open until it has the answer, so EOF means the page gave up.
 static void *watchForCancel(void *_) {
     char byte;
-    while (read(STDIN_FILENO, &byte, 1) > 0) {}
+    for (ssize_t n;;) {
+        n = read(STDIN_FILENO, &byte, 1);
+        if (n > 0 || (n < 0 && errno == EINTR)) continue;
+        break;
+    }
     gCancelled = 1;
+    pthread_mutex_lock(&gHelperLock);
     pid_t helper = gHelper;
+    if (helper > 0) kill(helper, SIGTERM);
+    pthread_mutex_unlock(&gHelperLock);
     if (helper <= 0) return NULL;
-    kill(helper, SIGTERM);
     for (int i = 0; i < 30 && gHelper == helper; i++) usleep(100000);
+    pthread_mutex_lock(&gHelperLock);
     if (gHelper == helper) kill(helper, SIGKILL);
+    pthread_mutex_unlock(&gHelperLock);
     return NULL;
 }
 
@@ -140,9 +161,15 @@ static void signInAsDia(NSString *userData) {
     }
 }
 
+// Through cfprefsd as `defaults write` did; macOS may map this path to Dia's own domain, so only write when unset.
 static void skipIntro(NSString *data) {
-    NSString *preferences = [data stringByAppendingPathComponent:@"Library/Preferences/company.thebrowser.dia"];
-    [[NSTask launchedTaskWithLaunchPath:@"/usr/bin/defaults" arguments:@[ @"write", preferences, @"hasPresentedOnboardingIntro", @"-bool", @"YES" ]] waitUntilExit];
+    NSString *folder = [data stringByAppendingPathComponent:@"Library/Preferences"];
+    CFStringRef preferences = (__bridge CFStringRef)[folder stringByAppendingPathComponent:@"company.thebrowser.dia"];
+    Boolean valid = false;
+    if (CFPreferencesGetAppBooleanValue(CFSTR("hasPresentedOnboardingIntro"), preferences, &valid) && valid) return;
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    CFPreferencesSetAppValue(CFSTR("hasPresentedOnboardingIntro"), kCFBooleanTrue, preferences);
+    CFPreferencesAppSynchronize(preferences);
 }
 
 static void forgetWindows(NSString *userData) {
@@ -207,31 +234,22 @@ static pid_t launchHelper(NSString *home, int toHelper[2], int fromHelper[2]) {
     const char *argv[] = { app.fileSystemRepresentation, profile.UTF8String, size.UTF8String, position.UTF8String, "--remote-debugging-pipe", "--mute-audio",
                            "-transientFeatureFlagOverrides", "sync-enabled=false", NULL };
 
-    NSString *fixedHome = [@"CFFIXED_USER_HOME=" stringByAppendingString:data];
-    size_t envCount = 0;
-    while (environ[envCount]) envCount++;
-    const char **envp = calloc(envCount + 2, sizeof *envp);
-    if (!envp) return 0;
-    memcpy(envp, environ, envCount * sizeof *envp);
-    envp[envCount] = fixedHome.UTF8String;
-
-    posix_spawn_file_actions_t files;
-    posix_spawn_file_actions_init(&files);
-    posix_spawn_file_actions_adddup2(&files, toHelper[0], 3);
-    posix_spawn_file_actions_adddup2(&files, fromHelper[1], 4);
-    posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0);
-    posix_spawnattr_t attrs;
-    posix_spawnattr_init(&attrs);
-    posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT);
-    responsibility_spawnattrs_setdisclaim(&attrs, 1);
+    // adddup2 onto 3 and 4 would clobber a pipe end already sitting there.
+    int childIn = toHelper[0] <= 4 ? fcntl(toHelper[0], F_DUPFD_CLOEXEC, 5) : toHelper[0];
+    int childOut = fromHelper[1] <= 4 ? fcntl(fromHelper[1], F_DUPFD_CLOEXEC, 5) : fromHelper[1];
     pid_t pid = 0;
-    int status = posix_spawn(&pid, argv[0], &files, &attrs, (char *const *)argv, (char *const *)envp);
-    posix_spawn_file_actions_destroy(&files);
-    posix_spawnattr_destroy(&attrs);
-    free(envp);
-    return status == 0 ? pid : 0;
+    if (childIn >= 0 && childOut >= 0) {
+        posix_spawn_file_actions_t files;
+        posix_spawn_file_actions_init(&files);
+        posix_spawn_file_actions_adddup2(&files, childIn, 3);
+        posix_spawn_file_actions_adddup2(&files, childOut, 4);
+        for (int fd = 0; fd < 3; fd++) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+        pid = DPSpawnDisclaimed(argv, @[ [@"CFFIXED_USER_HOME=" stringByAppendingString:data] ], &files);
+        posix_spawn_file_actions_destroy(&files);
+    }
+    if (childIn >= 0 && childIn != toHelper[0]) close(childIn);
+    if (childOut >= 0 && childOut != fromHelper[1]) close(childOut);
+    return pid;
 }
 
 static BOOL hasWindowOnScreen(pid_t pid) {
@@ -247,16 +265,12 @@ static DPStartup waitForStartupTab(pid_t pid, int seconds, NSString **targetId, 
     for (int tries = 0, tablessWindow = 0; tries < seconds * 4; tries++, usleep(250000)) {
         NSDictionary *targets = send(@"Target.getTargets", nil, nil);
         if (!targets) return DPStartupFailed;
-        NSDictionary *result = [targets[@"result"] isKindOfClass:NSDictionary.class] ? targets[@"result"] : nil;
-        NSArray *infos = [result[@"targetInfos"] isKindOfClass:NSArray.class] ? result[@"targetInfos"] : nil;
-        for (NSDictionary *target in infos) {
+        for (NSDictionary *target in asArray(asDictionary(targets[@"result"])[@"targetInfos"])) {
             if (![target isKindOfClass:NSDictionary.class] || ![target[@"type"] isEqual:@"page"]) continue;
-            NSString *tid = [target[@"targetId"] isKindOfClass:NSString.class] ? target[@"targetId"] : nil;
+            NSString *tid = asString(target[@"targetId"]);
             if (!tid) continue;
-            NSDictionary *reply = send(@"Browser.getWindowForTarget", @{ @"targetId" : tid }, nil);
-            NSDictionary *window = [reply[@"result"] isKindOfClass:NSDictionary.class] ? reply[@"result"] : nil;
-            NSDictionary *bounds = [window[@"bounds"] isKindOfClass:NSDictionary.class] ? window[@"bounds"] : nil;
-            if (![bounds[@"width"] intValue] || !window[@"windowId"]) continue;
+            NSDictionary *window = asDictionary(send(@"Browser.getWindowForTarget", @{ @"targetId" : tid }, nil)[@"result"]);
+            if (![asDictionary(window[@"bounds"])[@"width"] intValue] || !window[@"windowId"]) continue;
             *targetId = tid;
             *windowId = window[@"windowId"];
             return DPStartupReady;
@@ -310,6 +324,8 @@ static BOOL isTLSError(NSString *errorText) {
         && ([errorText containsString:@"ERR_CERT_"] || [errorText containsString:@"ERR_SSL_"]);
 }
 
+static NSString *navigationError(NSDictionary *navigation) { return asString(asDictionary(navigation[@"result"])[@"errorText"]); }
+
 static BOOL atOrigin(NSString *session, NSString *origin, void (^onEvent)(NSDictionary *event)) {
     for (int tries = 0; tries < 50; tries++, usleep(100000)) {
         NSArray *state = evaluateWithEvents(session, @"[location.origin, document.readyState]", onEvent);
@@ -344,11 +360,10 @@ static BOOL openOrigin(NSString *session, NSString *origin, NSString *pagePath) 
 
     void (^onEvent)(NSDictionary *) = ^(NSDictionary *event) {
         if (![event[@"method"] isEqualToString:@"Fetch.requestPaused"]) return;
-        NSDictionary *params = [event[@"params"] isKindOfClass:NSDictionary.class] ? event[@"params"] : nil;
-        NSString *requestId = [params[@"requestId"] isKindOfClass:NSString.class] ? params[@"requestId"] : nil;
-        NSDictionary *req = [params[@"request"] isKindOfClass:NSDictionary.class] ? params[@"request"] : nil;
-        NSString *url = [req[@"url"] isKindOfClass:NSString.class] ? req[@"url"] : nil;
-        NSString *type = [params[@"resourceType"] isKindOfClass:NSString.class] ? params[@"resourceType"] : nil;
+        NSDictionary *params = asDictionary(event[@"params"]);
+        NSString *requestId = asString(params[@"requestId"]);
+        NSString *url = asString(asDictionary(params[@"request"])[@"url"]);
+        NSString *type = asString(params[@"resourceType"]);
         if (!requestId) return;
         if ([type isEqualToString:@"Document"] && [originOfURL(url) isEqualToString:expectedOrigin]) {
             if (synthetic) {
@@ -364,7 +379,7 @@ static BOOL openOrigin(NSString *session, NSString *origin, NSString *pagePath) 
             }
             return;
         }
-        NSString *fromId = [params[@"redirectedRequestId"] isKindOfClass:NSString.class] ? params[@"redirectedRequestId"] : nil;
+        NSString *fromId = asString(params[@"redirectedRequestId"]);
         if ([type isEqualToString:@"Document"] && fromId && [originRequestIds containsObject:fromId])
             sawCrossOriginRedirect = YES;
         writeCDP(@"Fetch.failRequest", @{ @"requestId" : requestId, @"errorReason" : @"Aborted" }, session);
@@ -375,8 +390,7 @@ static BOOL openOrigin(NSString *session, NSString *origin, NSString *pagePath) 
     for (NSString *path in candidatePaths(pagePath)) {
         NSDictionary *nav = sendWithEvents(@"Page.navigate", @{ @"url" : [expectedOrigin stringByAppendingString:path] }, session, onEvent);
         if (!nav) break;
-        NSDictionary *navResult = [nav[@"result"] isKindOfClass:NSDictionary.class] ? nav[@"result"] : nil;
-        NSString *errorText = [navResult[@"errorText"] isKindOfClass:NSString.class] ? navResult[@"errorText"] : nil;
+        NSString *errorText = navigationError(nav);
         if (isTLSError(errorText)) {
             sawTLSError = YES;
             break;
@@ -389,14 +403,10 @@ static BOOL openOrigin(NSString *session, NSString *origin, NSString *pagePath) 
         }
     }
 
-    // Only synthesize a document after the real server at expectedOrigin completed TLS and responded or redirected cross-origin.
     if (!landed && !sawTLSError && (sawCrossOriginRedirect || sawServerResponse)) {
         synthetic = YES;
         NSDictionary *nav = sendWithEvents(@"Page.navigate", @{ @"url" : [expectedOrigin stringByAppendingString:@"/"] }, session, onEvent);
-        NSDictionary *navResult = [nav[@"result"] isKindOfClass:NSDictionary.class] ? nav[@"result"] : nil;
-        NSString *errorText = [navResult[@"errorText"] isKindOfClass:NSString.class] ? navResult[@"errorText"] : nil;
-        if (nav && !errorText.length)
-            landed = atOrigin(session, expectedOrigin, onEvent);
+        if (nav && !navigationError(nav).length) landed = atOrigin(session, expectedOrigin, onEvent);
     }
 
     if (landed && !synthetic)
@@ -430,11 +440,9 @@ static NSDictionary *runInHelper(pid_t pid, NSString *kind, NSString *origin, NS
 
     send(@"Browser.setWindowBounds", @{ @"windowId" : windowId, @"bounds" : sheetBounds() }, nil);
     NSDictionary *attached = send(@"Target.attachToTarget", @{ @"targetId" : targetId, @"flatten" : @YES }, nil);
-    NSDictionary *attachedResult = [attached[@"result"] isKindOfClass:NSDictionary.class] ? attached[@"result"] : nil;
-    NSString *session = [attachedResult[@"sessionId"] isKindOfClass:NSString.class] ? attachedResult[@"sessionId"] : nil;
+    NSString *session = asString(asDictionary(attached[@"result"])[@"sessionId"]);
     if (!session) return failure(@"Couldn't connect to the passkey copy of Dia.");
-    if (!openOrigin(session, origin, path))
-        return failure(@"Couldn't open the site in the passkey copy of Dia.");
+    if (!openOrigin(session, origin, path)) return failure(@"Couldn't open the site in the passkey copy of Dia.");
     tellDia(@"show", pid);
     // WebAuthn refuses an unfocused page, and focus comes once Dia has brought the copy forward.
     for (int tries = 0; tries < 30; tries++, usleep(100000))
@@ -465,6 +473,20 @@ static void closePair(int fds[2]) {
     }
 }
 
+static void closeHelperStreams(void) {
+    if (gFromHelper) fclose(gFromHelper);
+    if (gToHelper) fclose(gToHelper);
+    gFromHelper = gToHelper = NULL;
+}
+
+static void killHelper(pid_t pid) {
+    pthread_mutex_lock(&gHelperLock);
+    gHelper = 0;
+    kill(pid, SIGKILL);
+    pthread_mutex_unlock(&gHelperLock);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
 static int openPasskeyLock(NSString *home) {
     if (!home.length) return -1;
     if (![NSFileManager.defaultManager createDirectoryAtPath:home withIntermediateDirectories:YES attributes:nil error:nil]) return -1;
@@ -481,17 +503,17 @@ static BOOL lockPasskeyHelper(int lock) {
 }
 
 int DPRunPasskeyHost(NSString *home) {
-    NSDictionary *request = readMessage();
+    NSDictionary *request = readMessageFrom(stdin);
     if (!validRequest(request)) return 1;
     pthread_t watcher;
     if (pthread_create(&watcher, NULL, watchForCancel, NULL) == 0) pthread_detach(watcher);
 
     int lock = openPasskeyLock(home);
-    if (lock < 0) return writeMessage(failure(@"Couldn't open the passkey lock file.")), 1;
+    if (lock < 0) return bail(@"Couldn't open the passkey lock file.", 1);
     if (!lockPasskeyHelper(lock)) {
         close(lock);
-        if (gCancelled) return writeMessage(failure(@"The passkey request was cancelled.")), 0;
-        return writeMessage(failure(@"Couldn't lock the passkey helper.")), 1;
+        if (gCancelled) return bail(@"The passkey request was cancelled.", 0);
+        return bail(@"Couldn't lock the passkey helper.", 1);
     }
 
     int toHelper[2] = { -1, -1 }, fromHelper[2] = { -1, -1 };
@@ -500,41 +522,44 @@ int DPRunPasskeyHost(NSString *home) {
         closePair(toHelper);
         closePair(fromHelper);
         close(lock);
-        return writeMessage(failure(@"Couldn't start the passkey copy of Dia.")), 1;
+        return bail(@"Couldn't start the passkey copy of Dia.", 1);
     }
+    pthread_mutex_lock(&gHelperLock);
     gHelper = pid;
     if (gCancelled) kill(pid, SIGTERM);
-    close(toHelper[0]), toHelper[0] = -1;
-    close(fromHelper[1]), fromHelper[1] = -1;
+    pthread_mutex_unlock(&gHelperLock);
+    close(toHelper[0]);
+    toHelper[0] = -1;
+    close(fromHelper[1]);
+    fromHelper[1] = -1;
 
     gFromHelper = fdopen(fromHelper[0], "r");
     if (gFromHelper) fromHelper[0] = -1;
     gToHelper = fdopen(toHelper[1], "w");
     if (gToHelper) toHelper[1] = -1;
     if (!gFromHelper || !gToHelper) {
-        if (gFromHelper) fclose(gFromHelper), gFromHelper = NULL;
-        if (gToHelper) fclose(gToHelper), gToHelper = NULL;
+        closeHelperStreams();
         closePair(toHelper);
         closePair(fromHelper);
-        gHelper = 0;
-        kill(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        killHelper(pid);
         close(lock);
-        return writeMessage(failure(@"Couldn't connect to the passkey copy of Dia.")), 1;
+        return bail(@"Couldn't connect to the passkey copy of Dia.", 1);
     }
 
     NSDictionary *result = runInHelper(pid, request[@"kind"], request[@"origin"], request[@"path"], request[@"options"]);
     // Dia kills this process once it has the answer, so the copy has to quit before then.
     send(@"Browser.close", nil, nil);
     BOOL exited = NO;
-    for (int i = 0; i < 50 && !(exited = waitpid(pid, NULL, WNOHANG) != 0); i++) usleep(100000);
-    gHelper = 0;
-    if (!exited) {
-        kill(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+    for (int i = 0; i < 50 && !exited; i++) {
+        pthread_mutex_lock(&gHelperLock);
+        pid_t w = waitpid(pid, NULL, WNOHANG);
+        exited = w == pid || (w < 0 && errno == ECHILD);
+        if (exited) gHelper = 0;
+        pthread_mutex_unlock(&gHelperLock);
+        if (!exited) usleep(100000);
     }
-    fclose(gFromHelper), gFromHelper = NULL;
-    fclose(gToHelper), gToHelper = NULL;
+    if (!exited) killHelper(pid);
+    closeHelperStreams();
     close(lock);
     DPForgetApp([home stringByAppendingPathComponent:@"pristine/Dia.app"]);
     writeMessage(result);

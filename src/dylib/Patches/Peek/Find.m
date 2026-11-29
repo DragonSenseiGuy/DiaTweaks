@@ -12,14 +12,25 @@ static const CGFloat DPFindWidth = 260, DPFindHeight = 30, DPFindMargin = 8, DPF
 @property (nonatomic, strong) NSArray<NSButton *> *buttons;
 @end
 
+static void DPPeekStopFind(id page) {
+    if ([page respondsToSelector:@selector(stopFind)]) ((void (*)(id, SEL))objc_msgSend)(page, @selector(stopFind));
+}
+
 @implementation DPPeekFind
 - (BOOL)wantsUpdateLayer { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)mouseDown:(NSEvent *)event {}  // Swallows the click; the card's mouseDown would close it.
 
 - (void)updateLayer {
-    self.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
-    self.layer.borderColor = NSColor.separatorColor.CGColor;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+        self.layer.borderColor = NSColor.separatorColor.CGColor;
+    }];
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    self.layer.borderWidth = 1 / (self.window.backingScaleFactor ?: 2);
 }
 
 - (instancetype)initForPeek:(DPPeekCard *)peek {
@@ -57,18 +68,18 @@ static const CGFloat DPFindWidth = 260, DPFindHeight = 30, DPFindMargin = 8, DPF
 }
 
 - (void)step:(BOOL)forward {
-    NSObject *page = (NSObject *)self.peek.page;
+    id page = self.peek.page;
     SEL find = @selector(find:forward:matchCase:findMatch:completion:);
     NSString *text = self.field.stringValue;
     if (!text.length) {
         self.count.stringValue = @"";
-        return (void)([page respondsToSelector:@selector(stopFind)] ? [page performSelector:@selector(stopFind)] : nil);
+        return DPPeekStopFind(page);
     }
     if (![page respondsToSelector:find]) return;
     __weak DPPeekFind *weak = self;
     void (^done)(id) = ^(id result) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            NSInteger total = [[result valueForKey:@"numMatches"] integerValue], at = [[result valueForKey:@"activeMatchOrdinal"] integerValue];
+            NSInteger total = [DPValueForKey(result, @"numMatches") integerValue], at = [DPValueForKey(result, @"activeMatchOrdinal") integerValue];
             weak.count.stringValue = total ? [NSString stringWithFormat:@"%ld/%ld", (long)at, (long)total] : @"0";
         });
     };
@@ -108,8 +119,7 @@ BOOL DPPeekHideFind(DPPeekCard *peek) {
     DPPeekFind *bar = DPGet(peek, DPPeekFindKey);
     if (!bar) return NO;
     DPSet(peek, DPPeekFindKey, nil);
-    NSObject *page = (NSObject *)peek.page;
-    if ([page respondsToSelector:@selector(stopFind)]) [page performSelector:@selector(stopFind)];
+    DPPeekStopFind(peek.page);
     NSResponder *focus = peek.window.firstResponder;
     BOOL inBar = [focus isKindOfClass:NSView.class] && [(NSView *)focus isDescendantOf:bar];
     [bar removeFromSuperview];

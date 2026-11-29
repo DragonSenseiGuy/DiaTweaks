@@ -7,9 +7,8 @@
 
 extern DPPatch DPOpenSidebarInstantly;
 
-// WindowController opens a hidden sidebar or top tab bar only once an edge region reaches .hasLingered (2) or
-// .hasStopped (3). Lowering those two hidden-state edge checks to > .none (0) opens on first touch without touching
-// ARCUI.MouseListener's shared 0.08 s wait, which also drives pinned-tab cards and folder popovers.
+// Dia opens a hidden sidebar or top bar once an edge reaches .hasLingered (2) or .hasStopped (3); lowering both checks to > .none (0)
+// skips the wait without touching ARCUI.MouseListener's shared 0.08 s delay, which also drives pinned-tab cards and folder popovers.
 static const uint32_t DPWaitInner = 0x7100051f;
 static const uint32_t DPInstantInner = 0x7100011f;
 static const uint32_t DPWaitOuter = 0x7a419922;
@@ -67,13 +66,21 @@ static uint32_t *DPFindSiteIn(const uint32_t *text, NSUInteger words) {
     if (!text || words < DPSignatureCount) return NULL;
     NSUInteger limit = words - DPSignatureCount + 1, near = 0x18f0000, reach = 0x40000;
     uint32_t *found = NULL;
-    if (near >= reach && near + reach <= limit && DPSearch(text, near - reach, near + reach, &found) == 1) return found;
+    if (near >= reach && reach <= limit && near <= limit - reach && DPSearch(text, near - reach, near + reach, &found) == 1) return found;
     return DPSearch(text, 0, limit, &found) == 1 ? found : NULL;
 }
 
 static uint32_t *DPFindSite(void) {
+    const struct mach_header_64 *header = NULL;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const struct mach_header *image = _dyld_get_image_header(i);
+        if (image && image->filetype == MH_EXECUTE) {
+            header = (const struct mach_header_64 *)image;
+            break;
+        }
+    }
+    if (!header) return NULL;
     unsigned long size = 0;
-    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
     const uint32_t *text = (const uint32_t *)getsectiondata(header, "__TEXT", "__text", &size);
     return DPFindSiteIn(text, size / 4);
 }
@@ -83,12 +90,16 @@ static BOOL DPRewrite(uint32_t expected0, uint32_t expected1, uint32_t value0, u
     mach_vm_address_t mask = (mach_vm_address_t)vm_page_size - 1;
     mach_vm_address_t start = (mach_vm_address_t)DPSite & ~mask;
     mach_vm_size_t len = (((mach_vm_address_t)(DPSite + 2) + mask) & ~mask) - start;
-    if (mach_vm_protect(mach_task_self(), start, len, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return NO;
+    if (mach_vm_protect(mach_task_self(), start, len, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return NO;
     DPSite[0] = value0;
     DPSite[1] = value1;
-    mach_vm_protect(mach_task_self(), start, len, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     sys_icache_invalidate(DPSite, 2 * sizeof *DPSite);
-    return YES;
+    if (mach_vm_protect(mach_task_self(), start, len, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS) return YES;
+    DPSite[0] = expected0;
+    DPSite[1] = expected1;
+    sys_icache_invalidate(DPSite, 2 * sizeof *DPSite);
+    mach_vm_protect(mach_task_self(), start, len, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+    return NO;
 }
 
 static BOOL DPSearched;
@@ -117,17 +128,15 @@ static void DPInstallOpenSidebarInstantly(void) {
 static NSString *DPVerifyOpenSidebarInstantly(DPPatch *patch) {
     if (!patch->on && !DPSite) return nil;
     if (!DPSite) return @"the sidebar hover check isn't where it was";
-    BOOL fine = patch->on
-        ? (DPSite[0] == DPInstantInner && DPSite[1] == DPInstantOuter)
-        : (DPSite[0] == DPWaitInner && DPSite[1] == DPWaitOuter);
-    return fine ? nil : patch->on ? @"the wait is still there" : @"the wait is gone";
+    if (patch->on) return DPSite[0] == DPInstantInner && DPSite[1] == DPInstantOuter ? nil : @"the wait is still there";
+    return DPSite[0] == DPWaitInner && DPSite[1] == DPWaitOuter ? nil : @"the wait is gone";
 }
 
 DP_PATCH(DPOpenSidebarInstantly) {
     .key = @"openSidebarInstantly",
     .order = 116,
     .title = @"Open Sidebar Instantly",
-    .detail = @"With the sidebar hidden, open it the moment the pointer reaches the left edge instead of after Dia's short wait. A hidden tab bar at the top shows sooner too. Dia's animation and how it closes stay as they are. May need an update after some Dia releases.",
+    .detail = @"With the sidebar hidden, open it the moment the pointer reaches the left edge instead of after Dia’s short wait. A hidden tab bar at the top shows sooner too. Dia’s animation and how it closes stay as they are. May need an update after some Dia releases.",
     .symbol = @"arrow.right.to.line.circle.fill arrow.right.to.line",
     .tint = @"systemTealColor",
     .section = @"Sidebar & Tab Bar",

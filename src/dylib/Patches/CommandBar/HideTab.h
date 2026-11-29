@@ -23,6 +23,7 @@ void DPFreezeLists(NSWindow *window);
 NSString *DPRowName(NSCollectionView *list, NSIndexPath *path);
 NSString *DPTabIn(NSString *rowName);
 NSArray<NSString *> *DPListedTabs(NSWindow *window);
+BOOL DPListsTab(NSView *view, NSString *tabID);
 BOOL DPOnlyListedTab(NSString *tabID, NSString *closingID, NSWindow *window);
 void DPRelayoutLists(void);
 NSRect DPDiaRowFrame(NSCollectionViewLayout *layout, NSIndexPath *path);
@@ -39,7 +40,6 @@ void DPReleaseStrips(void);
 NSString *DPStripTabID(NSView *tabView);
 
 BOOL DPSelectionLayoutKnown(void);
-// Selection style enum: >= DPFirstFill is a retained NSColor, 0 is translucent fill, others are unselected.
 extern const uintptr_t DPFirstFill;
 BOOL DPStyleSelected(uintptr_t style);
 BOOL DPStyleNone(uintptr_t style);

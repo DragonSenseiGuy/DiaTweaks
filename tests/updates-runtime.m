@@ -63,6 +63,11 @@ static void pumpUntil(BOOL (^done)(void), NSTimeInterval timeout) {
         [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
 }
 
+static NSUInteger countInvocations(NSString *path, NSString *needle) {
+    NSString *log = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    return [[log componentsSeparatedByString:needle] count] - 1;
+}
+
 static void writeStubCLI(NSString *path, NSString *script) {
     [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
     [script writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -77,6 +82,7 @@ static BOOL hasLabelText(NSView *root, NSString *needle) {
 
 int main(void) {
     @autoreleasepool {
+        unsetenv("DIATWEAKS_DOMAIN");
         [NSApplication sharedApplication];
         method_exchangeImplementations(class_getInstanceMethod(NSUserDefaults.class, @selector(initWithSuiteName:)),
                                        class_getInstanceMethod(NSUserDefaults.class, @selector(dp_updatesInitWithSuiteName:)));
@@ -91,7 +97,6 @@ int main(void) {
         NSString *unpatchFile = [temp stringByAppendingPathComponent:@"unpatch.flag"];
         NSString *logFile = [temp stringByAppendingPathComponent:@"invocations.log"];
 
-        // 1. Missing CLI reports a non-nil launch error reason.
         __block BOOL gotMissing = NO;
         __block NSString *missingOut = @"x", *missingReason = nil;
         DPRunCLIReporting(@[@"check"], ^(NSString *output, NSString *reason) {
@@ -102,7 +107,6 @@ int main(void) {
         pumpUntil(^BOOL { return gotMissing; }, 3);
         expect(gotMissing && !missingOut && missingReason.length > 0, @"missing diapatch reports launch error reason");
 
-        // 2. Large stderr (>128 KB) before stdout does not deadlock DPRunCLIReporting.
         writeStubCLI(cli, [NSString stringWithFormat:
             @"#!/bin/sh\n"
             @"echo \"$*\" >> \"%@\"\n"
@@ -145,7 +149,6 @@ int main(void) {
         pumpUntil(^BOOL { return gotNoisy; }, 5);
         expect(gotNoisy && [noisyOut isEqualToString:@"ok\n"], @"large stderr does not deadlock DPRunCLIReporting");
 
-        // 3. Unpatchable failure clears when a newer patchable build appears.
         DPUpdates *updates = DPUpdates.shared;
         [NSData.data writeToFile:unpatchFile atomically:YES];
         __block BOOL checked = NO;
@@ -159,7 +162,6 @@ int main(void) {
         pumpUntil(^BOOL { return checked; }, 5);
         expect(![updates failed:DPDia], @"stale unpatchable error clears on newer patchable build");
 
-        // 4. Post-download recheck race: in-flight check started before download finished must not hide newly staged update.
         [NSData.data writeToFile:gateFile atomically:YES];
         __block BOOL staleCheckDone = NO, downloadDone = NO, stagedOnDownloadDone = NO;
         [updates check:^{ staleCheckDone = YES; }];
@@ -170,19 +172,16 @@ int main(void) {
         pumpUntil(^BOOL { return downloadDone; }, 5);
         expect(staleCheckDone && downloadDone && stagedOnDownloadDone, @"download finishing during in-flight check triggers fresh check seeing staged build");
 
-        // 5. DPSoftwareUpdateView displays staged version (not '<null>') when offline with null latest/size.
         DPSoftwareUpdateView *suView = [[DPSoftwareUpdateView alloc] initWithFrame:NSMakeRect(0, 0, 560, 400)];
         expect(hasLabelText(suView, @"Dia 1.59.0 (200)"), @"Software Update shows staged version when offline");
         expect(!hasLabelText(suView, @"<null>"), @"Software Update never shows <null> for staged version");
 
-        // 6. stopPretending clears pretend download state and invalidates progress timer.
         [updates pretend:DPTweaks];
         [updates download:DPTweaks then:nil];
         expect([updates downloading:DPTweaks], @"pretend download marks downloading");
         [updates stopPretending];
         expect(![updates downloading:DPTweaks], @"stopPretending clears downloading state");
 
-        // 7. DPInstallOnQuit skips unready staged/Dia.app, runs when staged/ready exists, and skips after DPHandOffAndQuit.
         NSString *stagedDia = DPSupport(@"staged/Dia.app");
         NSString *stagedReady = DPSupport(@"staged/ready");
         [NSFileManager.defaultManager createDirectoryAtPath:stagedDia withIntermediateDirectories:YES attributes:nil error:nil];
@@ -204,11 +203,70 @@ int main(void) {
         [@"" writeToFile:logFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
         DPHandOffAndQuit(@[@"uninstall"]);
         expect(DPTerminateCount == 1 && DPHandedOff, @"DPHandOffAndQuit marks handoff and terminates");
+        DPHandOffAndQuit(@[@"apply"]);
+        expect(DPTerminateCount == 1, @"second DPHandOffAndQuit is deduplicated and does not double-terminate");
         DPInstallOnQuit();
         usleep(150000);
         NSString *logAfterHandoff = [NSString stringWithContentsOfFile:logFile encoding:NSUTF8StringEncoding error:nil];
         expect([logAfterHandoff containsString:@"uninstall --wait"] && ![logAfterHandoff containsString:@"apply --wait"],
-               @"DPInstallOnQuit does not spawn racing apply after DPHandOffAndQuit uninstall");
+               @"DPInstallOnQuit and duplicate handoff do not spawn racing apply after DPHandOffAndQuit uninstall");
+
+        writeStubCLI(cli, @"#!/bin/sh\nprintf '{\"dia\":null,\"tweaks\":{\"installed\":\"v1.1.9\",\"latest\":\"v1.2.0\",\"size\":10,\"staged\":null,\"available\":true,\"releaseNotes\":\"\",\"error\":null}}'\n");
+        checked = NO;
+        [updates check:^{ checked = YES; }];
+        pumpUntil(^BOOL { return checked; }, 5);
+        expect(![updates available:DPDia] && ![updates staged:DPDia] && [updates available:DPTweaks],
+               @"non-dictionary dia entry in check JSON handled safely without exception");
+        DPSoftwareUpdateView *emptyNotesView = [[DPSoftwareUpdateView alloc] initWithFrame:NSMakeRect(0, 0, 560, 400)];
+        expect(!hasLabelText(emptyNotesView, @"Release Notes"), @"empty releaseNotes string does not render broken Release Notes link");
+        pumpUntil(^BOOL { return !updates.checking; }, 5);
+
+        writeStubCLI(cli, [NSString stringWithFormat:@"#!/bin/sh\necho \"$*\" >> \"%@\"\nsleep 0.2\nprintf '{\"dia\":null,\"tweaks\":{\"latest\":\"v1.2.0\",\"available\":true}}'\n", logFile]);
+        [@"" writeToFile:logFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        __block int finished = 0;
+        for (int i = 0; i < 4; i++) [updates check:^{ finished++; }];
+        pumpUntil(^BOOL { return finished == 4; }, 5);
+        NSString *checkLog = [NSString stringWithContentsOfFile:logFile encoding:NSUTF8StringEncoding error:nil];
+        expect(finished == 4 && [checkLog componentsSeparatedByString:@"check --json"].count == 2, @"overlapping checks share one diapatch run and all hear back");
+
+        // Home and the launch ask for a check, so mine respect Pause and never run twice a minute; Check Now never waits.
+        writeStubCLI(cli, [NSString stringWithFormat:@"#!/bin/sh\necho \"$*\" >> \"%@\"\nsleep 0.1\nprintf '{\"dia\":null,\"tweaks\":{\"latest\":\"v1.2.0\",\"available\":true}}'\n", logFile]);
+        [@"" writeToFile:logFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        DPPaused = YES;
+        __block BOOL pausedDone = NO;
+        [updates checkAutomatically:^{ pausedDone = YES; }];
+        usleep(300000);
+        pumpUntil(^BOOL { return !updates.checking; }, 2);
+        expect(pausedDone && countInvocations(logFile, @"check --json") == 0, @"an automatic check makes no calls while tweaks are paused and still finishes");
+        DPPaused = NO;
+        __block BOOL autoChecked = NO, autoCallback = NO;
+        [updates checkAutomatically:^{ autoCallback = YES; }];
+        pumpUntil(^BOOL {
+            BOOL done = countInvocations(logFile, @"check --json") > 0 && !updates.checking && autoCallback;
+            if (done) autoChecked = YES;
+            return done;
+        }, 5);
+        expect(autoChecked, @"an automatic check runs when nothing is paused");
+        __block BOOL throttledDone = NO;
+        [updates checkAutomatically:^{ throttledDone = YES; }];
+        usleep(300000);
+        pumpUntil(^BOOL { return !updates.checking; }, 2);
+        expect(throttledDone && countInvocations(logFile, @"check --json") == 1, @"a second automatic check within a minute is skipped and still calls done");
+        __block BOOL manualChecked = NO;
+        [updates check:^{ manualChecked = YES; }];
+        pumpUntil(^BOOL { return manualChecked; }, 5);
+        expect(countInvocations(logFile, @"check --json") == 2, @"Check Now is never throttled");
+
+        for (NSString *garbage in @[ @"[1,2,3]", @"not json at all", @"", @"7", @"null", @"{\"dia\":\"text\",\"tweaks\":[1]}", @"{\"dia\":{\"latest\":[1],\"available\":\"yes\",\"staged\":7,\"size\":\"big\",\"error\":3}}" ]) {
+            writeStubCLI(cli, [NSString stringWithFormat:@"#!/bin/sh\nprintf '%%s' '%@'\n", garbage]);
+            checked = NO;
+            [updates check:^{ checked = YES; }];
+            pumpUntil(^BOOL { return checked; }, 5);
+            expect(checked && !updates.checking && ![updates staged:DPDia] && ![updates staged:DPTweaks] && ![updates downloading:DPDia],
+                   [NSString stringWithFormat:@"check output %@ never leaves a check pending or a part staged", garbage]);
+            expect(![updates available:DPDia] && ![updates available:DPTweaks] && [updates progress:DPDia] <= 1,
+                   [NSString stringWithFormat:@"check output %@ reads as nothing available", garbage]);
+        }
 
         [NSUserDefaults.standardUserDefaults removePersistentDomainForName:DPTestDomain()];
         [NSFileManager.defaultManager removeItemAtPath:temp error:nil];

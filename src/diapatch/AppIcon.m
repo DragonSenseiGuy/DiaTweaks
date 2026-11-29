@@ -1,5 +1,6 @@
 #import "AppIcon.h"
 #import "IconCatalog.h"
+#import "TweakPrefs.h"
 #include <sys/stat.h>
 
 // Dia's own icon isn't always named AppIcon (beta builds use AppIconBeta).
@@ -7,21 +8,18 @@ static NSString *const DPIconAlias = @"DiaChosenIcon", *const DPDefaultChoice = 
 
 static NSString *DPInfoPath(NSString *app) { return [app stringByAppendingPathComponent:@"Contents/Info.plist"]; }
 
-static NSString *DPDomainName(void) { return @(getenv("DIATWEAKS_DOMAIN") ?: "com.diapatches"); }
+static NSString *DPCatalogPath(NSString *app) { return [app stringByAppendingPathComponent:@"Contents/Resources/Assets.car"]; }
+
+static NSString *DPBuildOf(NSString *app) { return [NSDictionary dictionaryWithContentsOfFile:DPInfoPath(app)][@"CFBundleVersion"]; }
+
+static NSString *DPRemoving(NSString *path, NSString *problem) {
+    [NSFileManager.defaultManager removeItemAtPath:path error:NULL];
+    return problem;
+}
 
 static BOOL DPIsSymlink(NSString *path) {
     struct stat info;
     return path && lstat(path.fileSystemRepresentation, &info) == 0 && S_ISLNK(info.st_mode);
-}
-
-static BOOL DPIconEnabled(NSString *home) {
-    NS_VALID_UNTIL_END_OF_SCOPE NSString *name = DPDomainName();
-    CFStringRef domain = (__bridge CFStringRef)name;
-    CFPreferencesAppSynchronize(domain);
-    if ([NSFileManager.defaultManager fileExistsAtPath:[home stringByAppendingPathComponent:@"paused"]]) return NO;
-    NSDictionary *safeMode = [NSDictionary dictionaryWithContentsOfFile:[home stringByAppendingPathComponent:@"safe-mode.plist"]];
-    if ([safeMode[@"level"] integerValue] > 0) return NO;
-    return CFPreferencesGetAppBooleanValue(CFSTR("appIcon"), domain, NULL);
 }
 
 static NSString *DPOwnIcon(NSString *app) {
@@ -31,16 +29,14 @@ static NSString *DPOwnIcon(NSString *app) {
 }
 
 static NSString *DPIconsFolder(NSString *app, NSString *home) {
-    NSString *build = [NSDictionary dictionaryWithContentsOfFile:DPInfoPath(app)][@"CFBundleVersion"];
+    NSString *build = DPBuildOf(app);
     return build ? [home stringByAppendingPathComponent:[@"icons/builds" stringByAppendingPathComponent:build]] : nil;
 }
 
 static NSString *DPChosenIcon(NSString *app, NSString *base, NSString *home) {
-    NS_VALID_UNTIL_END_OF_SCOPE NSString *name = DPDomainName();
-    CFStringRef domain = (__bridge CFStringRef)name;
     NSString *own = DPOwnIcon(app);
-    if (!DPIconEnabled(home)) return own;
-    NSString *icon = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("appIconChoice"), domain));
+    if (!DPTweakOn(home, @"appIcon")) return own;
+    NSString *icon = DPPref(@"appIconChoice");
     if (![icon isKindOfClass:NSString.class] || [icon isEqual:DPDefaultChoice]) return own;
     return [DPOpenCatalog(base, NO).allRenditionNames containsObject:icon] ? icon : own;
 }
@@ -92,9 +88,10 @@ static NSString *DPWriteBase(NSString *catalog, NSString *folder, NSString *home
     if (![files copyItemAtPath:catalog toPath:incoming error:NULL]) return @"couldn't copy Dia's catalog";
     for (NSString *icon in DPMissingIcons(incoming, home)) {
         NSString *problem = DPMergeCatalog(icon, incoming);
-        if (problem) return [files removeItemAtPath:incoming error:NULL], [NSString stringWithFormat:@"%@: %@", icon.lastPathComponent, problem];
+        if (problem) return DPRemoving(incoming, [NSString stringWithFormat:@"%@: %@", icon.lastPathComponent, problem]);
     }
-    return rename(incoming.fileSystemRepresentation, base.fileSystemRepresentation) == 0 ? nil : @"couldn't save the catalog";
+    if (rename(incoming.fileSystemRepresentation, base.fileSystemRepresentation) != 0) return DPRemoving(incoming, @"couldn't save the catalog");
+    return nil;
 }
 
 static void DPPruneBuilds(NSString *keep, NSString *alsoKeep) {
@@ -107,13 +104,12 @@ static void DPPruneBuilds(NSString *keep, NSString *alsoKeep) {
 }
 
 static NSString *DPCatalogSource(NSString *app, NSString *folder, NSString *home) {
-    NSString *catalog = [app stringByAppendingPathComponent:@"Contents/Resources/Assets.car"];
+    NSString *catalog = DPCatalogPath(app);
     if (!DPIsSymlink(catalog)) return [NSFileManager.defaultManager fileExistsAtPath:catalog] ? catalog : nil;
     NSString *pristine = [home stringByAppendingPathComponent:@"pristine/Dia.app"];
-    NSString *build = [NSDictionary dictionaryWithContentsOfFile:DPInfoPath(app)][@"CFBundleVersion"];
-    NSString *pristineBuild = [NSDictionary dictionaryWithContentsOfFile:DPInfoPath(pristine)][@"CFBundleVersion"];
-    NSString *pristineCatalog = [pristine stringByAppendingPathComponent:@"Contents/Resources/Assets.car"];
-    if (build && [build isEqual:pristineBuild] && !DPIsSymlink(pristineCatalog)
+    NSString *build = DPBuildOf(app);
+    NSString *pristineCatalog = DPCatalogPath(pristine);
+    if (build && [build isEqual:DPBuildOf(pristine)] && !DPIsSymlink(pristineCatalog)
         && [NSFileManager.defaultManager fileExistsAtPath:pristineCatalog]) return pristineCatalog;
     NSString *base = [folder stringByAppendingPathComponent:@"base.car"];
     if (folder && !DPIsSymlink(base) && [NSFileManager.defaultManager fileExistsAtPath:base]) return base;
@@ -122,7 +118,7 @@ static NSString *DPCatalogSource(NSString *app, NSString *folder, NSString *home
 }
 
 static NSString *DPRestoreCatalog(NSString *app, NSString *folder, NSString *home) {
-    NSString *catalog = [app stringByAppendingPathComponent:@"Contents/Resources/Assets.car"];
+    NSString *catalog = DPCatalogPath(app);
     if (DPIsSymlink(catalog)) {
         NSString *source = DPCatalogSource(app, folder, home);
         if (!source) return @"kept Dia's icons: couldn't find the original catalog";
@@ -131,7 +127,7 @@ static NSString *DPRestoreCatalog(NSString *app, NSString *folder, NSString *hom
         [files removeItemAtPath:incoming error:NULL];
         if (![files copyItemAtPath:source toPath:incoming error:NULL]
             || rename(incoming.fileSystemRepresentation, catalog.fileSystemRepresentation) != 0)
-            return [files removeItemAtPath:incoming error:NULL], @"kept Dia's icons: couldn't restore the catalog";
+            return DPRemoving(incoming, @"kept Dia's icons: couldn't restore the catalog");
     }
     NSURL *url = [NSURL fileURLWithPath:DPInfoPath(app)];
     NSMutableDictionary *info = [[NSMutableDictionary alloc] initWithContentsOfURL:url error:NULL];
@@ -146,8 +142,8 @@ static NSString *DPRestoreCatalog(NSString *app, NSString *folder, NSString *hom
 // Symlinking Assets.car outside the bundle fails codesign --strict (-67003), so only link while App Icon is on.
 NSString *DPPrepareIcons(NSString *app, NSString *installed, NSString *home) {
     NSString *folder = DPIconsFolder(app, home);
-    NSString *catalog = [app stringByAppendingPathComponent:@"Contents/Resources/Assets.car"];
-    if (!DPIconEnabled(home)) {
+    NSString *catalog = DPCatalogPath(app);
+    if (!DPTweakOn(home, @"appIcon")) {
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:DPInfoPath(app)];
         if (!DPIsSymlink(catalog) && ![info[@"CFBundleIconName"] isEqual:DPIconAlias] && !info[DPOwnIconKey]) return nil;
         return DPRestoreCatalog(app, folder, home);
@@ -162,7 +158,7 @@ NSString *DPPrepareIcons(NSString *app, NSString *installed, NSString *home) {
     [files removeItemAtPath:link error:NULL];
     NSString *current = [folder stringByAppendingPathComponent:@"current.car"];
     if (![files createSymbolicLinkAtPath:link withDestinationPath:current error:NULL] || rename(link.fileSystemRepresentation, catalog.fileSystemRepresentation) != 0)
-        return @"kept Dia's icons: couldn't link the catalog";
+        return DPRemoving(link, @"kept Dia's icons: couldn't link the catalog");
     NSURL *url = [NSURL fileURLWithPath:DPInfoPath(app)];
     NSMutableDictionary *info = [[NSMutableDictionary alloc] initWithContentsOfURL:url error:NULL];
     info[DPOwnIconKey] = DPOwnIcon(app);
@@ -173,7 +169,7 @@ NSString *DPPrepareIcons(NSString *app, NSString *installed, NSString *home) {
 }
 
 NSString *DPSwitchIcon(NSString *app, NSString *home) {
-    NSString *catalog = [app stringByAppendingPathComponent:@"Contents/Resources/Assets.car"];
+    NSString *catalog = DPCatalogPath(app);
     NSString *folder = DPIconsFolder(app, home), *base = [folder stringByAppendingPathComponent:@"base.car"];
     if (!folder || !DPIsSymlink(catalog) || ![NSFileManager.defaultManager fileExistsAtPath:base])
         return @"this Dia wasn't built for icon switching; run `diapatch install`";

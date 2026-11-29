@@ -1,7 +1,7 @@
 #import "HideToolbar.h"
 #import <Metal/Metal.h>
 
-extern DPPatch DPPeek;
+BOOL DPSamplesProgressColors;
 static char DPDiaColorsKey;
 // TLS so Chromium/Skia background Metal encoders never race on or misattribute the main thread's indicator draw.
 static _Thread_local void *DPDrawing;
@@ -49,8 +49,7 @@ static simd_float3 DPRGB(NSColor *color) {
 }
 
 static NSData *DPDiaColorsIn(NSView *pane) {
-    NSView *bar = DPSubview(pane, DPDiaToolbar);
-    NSView *indicator = bar ? DPFindView(bar, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaLoadingIndicator); }) : nil;
+    NSView *indicator = DPFindView(DPSubview(pane, DPDiaToolbar), ^BOOL(NSView *view) { return DPIsKind(view, DPDiaLoadingIndicator); });
     __block NSData *colors = DPGet(indicator, &DPDiaColorsKey);
     if (!colors && indicator) DPFindView(indicator, ^BOOL(NSView *view) { return (colors = DPGet(view, &DPDiaColorsKey)) != nil; });
     return colors ?: DPLastDiaColors;
@@ -72,7 +71,7 @@ void DPProgressColors(NSView *pane, NSString *choice, simd_float3 *primary, simd
 }
 
 static void DPIndicator_drawInMTKView(id self, SEL _cmd, id view) {
-    if (!(DPHideToolbar.on && DPShowLoadingProgress.on) && !DPPeek.on) return DPCallOriginal(DPIndicator_drawInMTKView, self, view);
+    if (!(DPHideToolbar.on && DPShowLoadingProgress.on) && !DPSamplesProgressColors) return DPCallOriginal(DPIndicator_drawInMTKView, self, view);
     void *prev = DPDrawing;
     DPDrawing = (__bridge void *)self;
     DPCallOriginal(DPIndicator_drawInMTKView, self, view);

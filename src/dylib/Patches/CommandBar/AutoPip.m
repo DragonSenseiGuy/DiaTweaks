@@ -1,8 +1,7 @@
 #import "Patches/CommandBar/AutoPip.h"
+#import "Patches/CommandBar/CommandBarOverlay.h"
 
-extern DPPatch DPCommandBar;
-
-// Defer PiP requests during bar-triggered tab round-trips so exitPictureInPicture cancels them while real switches still fire.
+// A bar's tab round-trip would trigger PiP, so requests wait here and exitPictureInPicture cancels them; real switches still fire.
 static const double DPHoldSeconds = 0.6;
 static int DPHolds;
 static NSHashTable *DPHeld;
@@ -38,7 +37,7 @@ void DPHoldAutoPip(void) {
 }
 
 static void DPTabList_backgroundDoubleClick(NSView *self, SEL _cmd, id gesture) {
-    DPHoldAutoPip();
+    if (!DPOverPinnedHeader(self, gesture)) DPHoldAutoPip();
     DPCallOriginal(DPTabList_backgroundDoubleClick, self, gesture);
 }
 

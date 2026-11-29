@@ -1,6 +1,6 @@
 #import "Patches/Peek/Peek.h"
 
-static const CGFloat DPPeekShadowRoom = 48, DPPeekEdgeAlpha = 0.12;
+static const CGFloat DPPeekEdgeAlpha = 0.12;
 static NSHashTable<DPPeekCard *> *DPPeekCards;
 
 static NSRect DPPeekCardRect(NSRect area) {
@@ -44,12 +44,17 @@ static NSRect DPPeekCardRect(NSRect area) {
     }
 }
 
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    self.clip.layer.borderWidth = 1 / (self.window.backingScaleFactor ?: 2);
+    self.needsLayout = YES;
+}
+
 - (NSRect)cardFrame {
     NSRect card = DPPeekCardRect(self.bounds), page = self.bounds;
     CGFloat g = self.grown;
     NSRect frame = NSMakeRect(NSMinX(card) + (NSMinX(page) - NSMinX(card)) * g, NSMinY(card) + (NSMinY(page) - NSMinY(card)) * g,
                               NSWidth(card) + (NSWidth(page) - NSWidth(card)) * g, NSHeight(card) + (NSHeight(page) - NSHeight(card)) * g);
-    // Pixel-aligned: fractional placement blurs Chromium's text.
     return [self backingAlignedRect:frame options:NSAlignAllEdgesNearest];
 }
 
@@ -59,9 +64,9 @@ static NSRect DPPeekCardRect(NSRect area) {
     self.dim.frame = self.bounds;
     self.card.frame = NSInsetRect(card, -DPPeekShadowRoom, -DPPeekShadowRoom);
     self.clip.frame = self.shade.frame = NSInsetRect(self.card.bounds, DPPeekShadowRoom, DPPeekShadowRoom);
-    self.clip.layer.borderColor = [NSColor colorWithWhite:1 alpha:DPPeekEdgeAlpha * (1 - self.grown)].CGColor;
+    DPWithoutAnimation(^{ self.clip.layer.borderColor = [NSColor colorWithWhite:1 alpha:DPPeekEdgeAlpha * (1 - self.grown)].CGColor; });
     self.controls.frame = DPPeekControlsFrame(self, (NSRect){{NSMaxX(card) + 12, NSMinY(card) + 4}, self.controls.frame.size});
-    // Not animated with the sidebar slide: the page redraws at its new size at once, so it must cover both card sizes meanwhile.
+    // The page redraws at its new size at once instead of animating with the sidebar slide, so it covers both card sizes meanwhile.
     CGFloat bar = DPPeekToolbarInset(self);
     NSSize page = NSMakeSize(NSWidth(self.clip.bounds), MAX(0, NSHeight(self.clip.bounds) - bar));
     if (self.paneMoves) page = NSMakeSize(MAX(page.width, NSWidth(self.host.frame)), MAX(page.height, NSHeight(self.host.frame)));
@@ -71,7 +76,8 @@ static NSRect DPPeekCardRect(NSRect area) {
         BOOL flipped = self.clip.isFlipped;
         self.host.frame = (NSRect){{0, flipped ? bar : NSHeight(self.clip.bounds) - bar - page.height}, page};
         DPPeekPlaceToolbar(self);
-        DPPeekLayoutHints(self.controls, NSWidth(self.bounds) - NSMaxX(self.controls.frame) - 8);
+        // The hints rebuild once a grow or pane slide settles; redoing all three every frame costs more than the motion.
+        if (!self.paneMoves && (self.grown <= 0 || self.grown >= 1)) DPPeekLayoutHints(self.controls, NSWidth(self.bounds) - NSMaxX(self.controls.frame) - 8);
     }];
 }
 
@@ -151,24 +157,42 @@ static NSRect DPPeekCardRect(NSRect area) {
 }
 
 - (void)dealloc {
+    DPPeekChatDetachBridge(_chatBridge);
+    _chatBridge = nil;
     if (_monitor) [NSEvent removeMonitor:_monitor];
     DPPeekUnwatchPane(_paneObserver);
     [self stopMotion];
 }
 
-- (void)handOver {
+- (void)handOverTo:(NSView *)destination attach:(void (^)(void))attach {
     NSWindow *window = self.window ?: self.originWindow;
     [self stopMotion];
     [self stopWatching];
     [DPPeekCards removeObject:self];
+    BOOL promoting = destination && self.grown >= 1 && !self.isHiddenOrHasHiddenAncestor;
+    if (promoting) {
+        // Keep the expanded card in place until its page is attached to the tab.
+        [CATransaction begin];
+        id<DPPeekPage> page = self.page;
+        self.page = nil;  // Ignore nested attachment while the closing card is still mounted.
+        [page detachFromPaneHostView:self.host];
+        if (attach) attach();
+    }
     [self removeFromSuperview];
     DPPeekUpdateSyncTimer();
     [window resetCursorRects];
+    if (promoting) {
+        [CATransaction commit];
+        DPPeekCompleteHandoff(self, destination);
+        return;
+    }
     // The card must be off screen before the page detaches, or it flashes blank.
     if (!self.hidden && self.grown < 1) [CATransaction flush];
     id<DPPeekPage> page = self.page;
     self.page = nil;
     [page detachFromPaneHostView:self.host];
+    if (attach) attach();
+    DPPeekCompleteHandoff(self, nil);
 }
 
 @end
@@ -186,7 +210,7 @@ id DPPeekPageIn(NSWindow *window) { return DPPeekCardIn(window).page; }
 
 NSArray<DPPeekCard *> *DPPeekAllCards(NSWindow *window) {
     NSMutableArray<DPPeekCard *> *cards = [NSMutableArray array];
-    for (DPPeekCard *peek in DPPeekCards.allObjects) {
+    for (DPPeekCard *peek in DPPeekCards) {
         NSWindow *owner = peek.window ?: peek.originWindow;
         if (!window || owner == window) [cards addObject:peek];
     }
@@ -223,8 +247,6 @@ DPPeekCard *DPPeekCardForOrigin(NSWindow *window, NSString *originTabID, id sour
 @implementation DPPeekBacking
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self updateLayer]; }
-
-// Resolve inside effectiveAppearance so windowBackgroundColor isn't stuck on Light in Dark Mode.
 - (void)updateLayer {
     [self.effectiveAppearance performAsCurrentDrawingAppearance:^{ self.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor; }];
 }

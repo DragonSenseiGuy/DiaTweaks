@@ -1,4 +1,5 @@
 #import "BriefLanguage.h"
+#import "TweakPrefs.h"
 
 // The dylib reads this heading back to see which language the installed Dia writes in: keep the two in step.
 static NSString *const DPBriefHeading = @"## Output language: ";
@@ -27,13 +28,8 @@ static BOOL DPKnownLanguage(NSString *name) {
 }
 
 static NSString *DPChosenLanguage(NSString *home) {
-    if (home && [NSFileManager.defaultManager fileExistsAtPath:[home stringByAppendingPathComponent:@"paused"]]) return nil;
-    const char *custom = getenv("DIATWEAKS_DOMAIN");
-    NS_VALID_UNTIL_END_OF_SCOPE NSString *name = custom && *custom ? @(custom) : @"com.diapatches";
-    CFStringRef domain = (__bridge CFStringRef)name;
-    CFPreferencesAppSynchronize(domain);
-    if (!CFPreferencesGetAppBooleanValue(CFSTR("briefLanguage"), domain, NULL)) return nil;
-    id language = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("briefLanguageChoice"), domain));
+    if (!DPTweakOn(home, @"briefLanguage")) return nil;
+    id language = DPPref(@"briefLanguageChoice");
     if (!language) return DPSystemLanguage();
     return [language isKindOfClass:NSString.class] ? language : @"";
 }
@@ -45,6 +41,8 @@ NSString *DPPrepareBriefLanguage(NSString *app, NSString *home) {
     NSString *path = [app stringByAppendingPathComponent:DPBriefPrompt];
     NSString *prompt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
     if (!prompt) return @"kept the Morning Brief's language: this Dia has no brief prompt";
+    NSRange existing = [prompt rangeOfString:[@"\n\n" stringByAppendingString:DPBriefHeading] options:NSBackwardsSearch];
+    if (existing.location != NSNotFound) prompt = [prompt substringToIndex:existing.location];
     NSString *rule = [NSString stringWithFormat:
         @"\n\n%@%@\n"
         @"Write every piece of text the user reads in %@: titles, bodies, labels, notes, blurbs, greetings, and each cta_label and cta_prompt. "

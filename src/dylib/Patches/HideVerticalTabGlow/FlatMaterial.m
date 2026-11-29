@@ -32,9 +32,13 @@ NSString *DPVerifyFlatTabMaterial(NSView *shape, BOOL on) {
 static void DPGlass_viewDidMoveToSuperview(NSView *self, SEL _cmd) {
     DPCallOriginal(DPGlass_viewDidMoveToSuperview, self);
     if (!DPHideVerticalTabGlow.on && !DPHasTabOverride(self)) return;
-    for (NSView *up = self.superview; up; up = up.superview)
-        if (DPIsKind(up, DPDiaTabShape)) return DPHideTabDecoration(self, up);
-    DPRestoreTabDecoration(self);
+    DPWithoutAnimation(^{
+        NSView *shape = nil;
+        for (NSView *up = self.superview; up; up = up.superview)
+            if (DPIsKind(up, DPDiaTabShape)) { shape = up; break; }
+        if (shape) DPHideTabDecoration(self, shape);
+        else DPRestoreTabDecoration(self);
+    });
 }
 
 void DPInstallFlatTabMaterial(void) {

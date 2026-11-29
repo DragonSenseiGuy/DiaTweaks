@@ -1,4 +1,5 @@
 #import "Patches/CompactTabRows/CompactTabRows.h"
+#import <dlfcn.h>
 
 extern DPPatch DPCompactTabRows;
 
@@ -15,14 +16,26 @@ static NSArray<NSCollectionViewLayoutAttributes *> *DPKeptAttributes(NSCollectio
     return elements(layout, @selector(layoutAttributesForElementsInRect:), NSMakeRect(-1e5, -1e5, 2e5, 1e7));
 }
 
-static CGFloat DPRowHeight(NSArray<NSCollectionViewLayoutAttributes *> *all) {
-    NSCountedSet<NSNumber *> *heights = [NSCountedSet set];
-    for (NSCollectionViewLayoutAttributes *a in all)
-        if (a.representedElementCategory == NSCollectionElementCategoryItem) [heights addObject:@(round(NSHeight(a.frame) * 2) / 2)];
-    NSNumber *row = nil;
-    for (NSNumber *each in heights) if (!row || [heights countForObject:each] > [heights countForObject:row]) row = each;
-    return row.doubleValue;
+CGFloat DPModalItemHeight(NSArray<NSCollectionViewLayoutAttributes *> *attributes, CGFloat minimum) {
+    enum { DPKinds = 32 };
+    CGFloat heights[DPKinds];
+    NSUInteger counts[DPKinds], kinds = 0, best = 0;
+    for (NSCollectionViewLayoutAttributes *item in attributes) {
+        if (item.representedElementCategory != NSCollectionElementCategoryItem || NSHeight(item.frame) < minimum) continue;
+        CGFloat height = round(NSHeight(item.frame) * 2) / 2;
+        NSUInteger index = 0;
+        while (index < kinds && heights[index] != height) index++;
+        if (index == kinds) {
+            if (kinds == DPKinds) continue;
+            heights[kinds] = height;
+            counts[kinds++] = 0;
+        }
+        if (++counts[index] > counts[best]) best = index;
+    }
+    return kinds ? heights[best] : 0;
 }
+
+static CGFloat DPRowHeight(NSArray<NSCollectionViewLayoutAttributes *> *all) { return DPModalItemHeight(all, 0); }
 
 static char DPMovesKey;
 
@@ -33,7 +46,25 @@ static void DPReportHeight(NSCollectionViewLayout *layout, double height) {
     NSView *list = layout.collectionView;
     while (list && !DPIsKind(list, DPDiaTabList)) list = list.superview;
     void **handler = list ? DPIvar(list, "onPreferredHeightUpdated") : NULL;
-    if (handler && handler[0]) ((DPHeightHandler)handler[0])(height + layout.collectionView.enclosingScrollView.contentInsets.top, handler[1]);
+    if (!handler || !handler[0]) return;
+    static void *(*retainFn)(void *);
+    static void (*releaseFn)(void *);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        retainFn = dlsym(RTLD_DEFAULT, "swift_retain");
+        releaseFn = dlsym(RTLD_DEFAULT, "swift_release");
+    });
+    void *fn = handler[0], *ctx = handler[1];
+    if (ctx && retainFn) retainFn(ctx);
+    ((DPHeightHandler)fn)(height + layout.collectionView.enclosingScrollView.contentInsets.top, ctx);
+    if (ctx && releaseFn) releaseFn(ctx);
+}
+
+typedef struct { CGRect now, then; } DPMove;
+
+static int DPCompareDoubles(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
 }
 
 static void DPLayout_prepareLayout(NSCollectionViewLayout *self, SEL _cmd) {
@@ -43,40 +74,66 @@ static void DPLayout_prepareLayout(NSCollectionViewLayout *self, SEL _cmd) {
     NSArray<NSCollectionViewLayoutAttributes *> *all = DPKeptAttributes(self);
     CGFloat height = DPRowHeight(all), cut = height - DPCompactRowHeight();
     if (!contentHeight || cut < 0.5) return DPSet(self, &DPMovesKey, nil);
-    NSMutableArray<NSValue *> *rows = [NSMutableArray new];
+    NSUInteger count = all.count, rows = 0;
+    NSMutableData *scratch = [NSMutableData dataWithLength:(count + 1) * sizeof(double)];
+    double *top = scratch.mutableBytes;
+    BOOL sorted = YES;
     for (NSCollectionViewLayoutAttributes *a in all)
-        if (a.representedElementCategory == NSCollectionElementCategoryItem && NSHeight(a.frame) >= height - 0.5)
-            [rows addObject:[NSValue valueWithRect:NSMakeRect(NSMinX(a.frame), NSMinY(a.frame), NSWidth(a.frame), height)]];
-    NSMutableArray<NSArray<NSValue *> *> *moves = [NSMutableArray new];
-    for (NSCollectionViewLayoutAttributes *a in all) {
-        NSRect frame = a.frame;
-        for (NSValue *value in rows) {
-            NSRect row = value.rectValue;
-            // A folder's first row starts 3 pt up into its header.
-            if (NSMaxY(row) <= NSMinY(a.frame) + 3.5) frame.origin.y -= cut;
-            else if (NSMinY(row) >= NSMinY(a.frame) - 0.5 && NSMaxY(row) <= NSMaxY(a.frame) + 0.5) frame.size.height -= cut;
+        if (a.representedElementCategory == NSCollectionElementCategoryItem && NSHeight(a.frame) >= height - 0.5) {
+            double y = NSMinY(a.frame);
+            if (rows && y < top[rows - 1]) sorted = NO;
+            top[rows++] = y;
         }
-        if (a.representedElementCategory == NSCollectionElementCategoryItem)
-            [moves addObject:@[ [NSValue valueWithRect:frame], [NSValue valueWithRect:a.frame] ]];
+    if (!sorted) qsort(top, rows, sizeof *top, DPCompareDoubles);
+    NSMutableData *moves = [NSMutableData dataWithLength:count * sizeof(DPMove)];
+    DPMove *move = moves.mutableBytes;
+    NSUInteger moved = 0, cAbove = 0, cFrom = 0, cTo = 0;
+    for (NSCollectionViewLayoutAttributes *a in all) {
+        NSRect dia = a.frame, frame = dia;
+        // Rows above shift it up; rows it holds shrink it. A folder's first row starts 3 pt up into its header.
+        double aboveLimit = NSMinY(dia) + 3.5, fromLimit = NSMinY(dia) - 0.5, toLimit = NSMaxY(dia) + 0.5;
+        while (cAbove > 0 && top[cAbove - 1] + height > aboveLimit) cAbove--;
+        while (cAbove < rows && top[cAbove] + height <= aboveLimit) cAbove++;
+        while (cFrom > 0 && top[cFrom - 1] >= fromLimit) cFrom--;
+        while (cFrom < rows && top[cFrom] < fromLimit) cFrom++;
+        while (cTo > 0 && top[cTo - 1] + height > toLimit) cTo--;
+        while (cTo < rows && top[cTo] + height <= toLimit) cTo++;
+        NSUInteger from = MAX(cAbove, cFrom);
+        frame.origin.y -= cut * cAbove;
+        if (cTo > from) frame.size.height -= cut * (cTo - from);
+        if (a.representedElementCategory == NSCollectionElementCategoryItem) move[moved++] = (DPMove){frame, dia};
         a.frame = frame;
     }
-    *contentHeight -= cut * rows.count;
+    moves.length = moved * sizeof(DPMove);
+    *contentHeight -= cut * rows;
     DPSet(self, &DPMovesKey, moves);
     DPReportHeight(self, *contentHeight);
 }
 
-CGFloat DPTabListDiaY(NSArray<NSArray<NSValue *> *> *moves, CGFloat y) {
-    NSArray<NSValue *> *inside = nil, *above = nil;
-    for (NSArray<NSValue *> *move in moves) {
-        NSRect now = move[0].rectValue;
-        if (y >= NSMinY(now) && y < NSMaxY(now) && (!inside || NSHeight(now) < NSHeight(inside[0].rectValue))) inside = move;
-        if (NSMaxY(now) <= y && (!above || NSMaxY(now) > NSMaxY(above[0].rectValue))) above = move;
+static CGFloat DPDiaYIn(const DPMove *moves, NSUInteger count, CGFloat y) {
+    const DPMove *inside = NULL, *above = NULL;
+    for (NSUInteger i = 0; i < count; i++) {
+        NSRect now = moves[i].now;
+        if (y >= NSMinY(now) && y < NSMaxY(now) && (!inside || NSHeight(now) < NSHeight(inside->now))) inside = &moves[i];
+        if (NSMaxY(now) <= y && (!above || NSMaxY(now) > NSMaxY(above->now))) above = &moves[i];
     }
     if (inside) {
-        NSRect now = inside[0].rectValue, then = inside[1].rectValue;
+        NSRect now = inside->now, then = inside->then;
         return NSMinY(then) + (y - NSMinY(now)) * NSHeight(then) / NSHeight(now);
     }
-    return above ? y - NSMaxY(above[0].rectValue) + NSMaxY(above[1].rectValue) : y;
+    return above ? y - NSMaxY(above->now) + NSMaxY(above->then) : y;
+}
+
+static NSData *DPPackedMoves(NSArray<NSArray<NSValue *> *> *moves) {
+    NSMutableData *packed = [NSMutableData dataWithLength:moves.count * sizeof(DPMove)];
+    DPMove *move = packed.mutableBytes;
+    for (NSArray<NSValue *> *each in moves) *move++ = (DPMove){each[0].rectValue, each[1].rectValue};
+    return packed;
+}
+
+CGFloat DPTabListDiaY(NSArray<NSArray<NSValue *> *> *moves, CGFloat y) {
+    NSData *packed = DPPackedMoves(moves);
+    return DPDiaYIn(packed.bytes, packed.length / sizeof(DPMove), y);
 }
 
 @interface DPCompactDrag : NSProxy
@@ -121,29 +178,32 @@ void DPPlaceDraggedTab(void) {
     }
 }
 
+void DPClearDraggedTab(void) { DPDragHandedSet = NO; }
+
 static id<NSDraggingInfo> DPDiaDrag(NSView *tabList, id<NSDraggingInfo> info) {
     if (!DPCompactTabRows.on) return info;
     NSCollectionView *list = (NSCollectionView *)DPFindView(tabList, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaTabListCollection); });
-    NSArray *moves = DPGet(list.collectionViewLayout, &DPMovesKey);
+    NSData *moves = DPGet(list.collectionViewLayout, &DPMovesKey);
     if (!moves) return info;
     NSPoint point = [list convertPoint:info.draggingLocation fromView:nil];
-    point.y = DPTabListDiaY(moves, point.y);
+    point.y = DPDiaYIn(moves.bytes, moves.length / sizeof(DPMove), point.y);
     return DPDraggingInfoAt(info, [list convertPoint:point toView:nil]);
 }
 
 static NSDragOperation DPTabList_entered(NSView *self, SEL _cmd, id<NSDraggingInfo> info) {
     NSDragOperation operation = DPCallOriginal(DPTabList_entered, self, DPDiaDrag(self, info));
-    DPPlaceDraggedTab();
+    if (DPCompactTabRows.on) DPPlaceDraggedTab();
     return operation;
 }
 static NSDragOperation DPTabList_updated(NSView *self, SEL _cmd, id<NSDraggingInfo> info) {
     NSDragOperation operation = DPCallOriginal(DPTabList_updated, self, DPDiaDrag(self, info));
-    DPPlaceDraggedTab();
+    if (DPCompactTabRows.on) DPPlaceDraggedTab();
     return operation;
 }
+
 // Clear before a drop so its proxied point isn't applied to the next drag.
 static BOOL DPDropped(BOOL result) {
-    DPDragHandedSet = NO;
+    DPClearDraggedTab();
     return result;
 }
 static BOOL DPTabList_prepare(NSView *self, SEL _cmd, id<NSDraggingInfo> info) { return DPDropped(DPCallOriginal(DPTabList_prepare, self, DPDiaDrag(self, info))); }
@@ -177,20 +237,34 @@ static void DPLabel_layout(NSTextField *self, SEL _cmd) {
     self.superview.needsLayout = YES;
 }
 
+static char DPHeaderYKey;
+
 static void DPGroupCell_layout(NSView *self, SEL _cmd) {
     DPCallOriginal(DPGroupCell_layout, self);
     CGFloat target = DPCompactRowHeight();
-    if (!DPCompactTabRows.on || NSHeight(self.bounds) <= target + 0.5) return;
+    BOOL active = DPCompactTabRows.on && NSHeight(self.bounds) > target + 0.5;
     for (NSView *header in self.subviews) {
+        if (DPIsKind(header, DPDiaTabGroupBackground)) continue;
+        if (!active && !DPGet(header, &DPHeaderYKey)) continue;
+        CGFloat diaY = [DPDiaValue(header, &DPHeaderYKey, @(NSMinY(header.frame))) doubleValue];
         CGFloat extra = NSHeight(header.frame) - (target - 3);
-        if (!DPIsKind(header, DPDiaTabGroupBackground) && extra > 0.5 && NSHeight(header.frame) < DPOldRowHeight + 1.5 && NSMinY(header.frame) > 1)
-            [header setFrameOrigin:NSMakePoint(NSMinX(header.frame), NSMinY(header.frame) - extra / 2)];
+        BOOL shift = active && extra > 0.5 && NSHeight(header.frame) < DPOldRowHeight + 1.5 && diaY > 1;
+        CGFloat wantY = shift ? diaY - extra / 2 : diaY;
+        if (shift) DPOverride(header, &DPHeaderYKey, @(diaY), @(wantY));
+        else if (DPGet(header, &DPHeaderYKey)) DPSet(header, &DPHeaderYKey, nil);
+        if (fabs(NSMinY(header.frame) - wantY) > 0.01 && DPMayAdjust(header))
+            [header setFrameOrigin:NSMakePoint(NSMinX(header.frame), wantY)];
     }
 }
 
 static id DPIvarObject(id object, const char *name) {
     void **slot = DPIvar(object, name);
     return slot ? (__bridge id)*slot : nil;
+}
+
+static CAShapeLayer *DPShapeLayerIvar(id object, const char *name) {
+    id layer = DPIvarObject(object, name);
+    return [layer isKindOfClass:CAShapeLayer.class] ? layer : nil;
 }
 
 static CGPathRef DPFitTabPath(CGPathRef source, CGRect box, CGFloat height) {
@@ -246,47 +320,44 @@ static void DPTabShape_layout(NSView *self, SEL _cmd) {
     if (!shape || *shape != 0) return;
     CGFloat height = NSHeight(self.bounds);
     if (height < 0.5) return;
-    CAShapeLayer *shapeLayer = DPIvarObject(self, "$__lazy_storage_$_shapeLayer");
-    if (![shapeLayer isKindOfClass:CAShapeLayer.class] || !shapeLayer.path || CGPathIsEmpty(shapeLayer.path)) return;
+    CAShapeLayer *shapeLayer = DPShapeLayerIvar(self, "$__lazy_storage_$_shapeLayer");
+    if (!shapeLayer.path || CGPathIsEmpty(shapeLayer.path)) return;
     CGRect box = CGPathGetPathBoundingBox(shapeLayer.path);
     if (CGRectGetHeight(box) <= height + 0.5) return;
     CGPathRef path = DPFitTabPath(shapeLayer.path, box, height);
     if (!path) return;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    shapeLayer.path = path;
-    CAShapeLayer *borderMask = DPIvarObject(self, "$__lazy_storage_$_gradientBorderMaskLayer");
-    if ([borderMask isKindOfClass:CAShapeLayer.class]) borderMask.path = path;
-    CALayer *shadow = DPIvarObject(self, "$__lazy_storage_$_shadowLayer");
-    if ([shadow isKindOfClass:CALayer.class]) {
-        NSEdgeInsets *outsets = DPIvar(self, "horizontalShadowOutsets");
-        CGAffineTransform shift = CGAffineTransformMakeTranslation(outsets ? outsets->left : 0, 0);
-        CGPathRef shifted = CGPathCreateCopyByTransformingPath(path, &shift);
-        shadow.shadowPath = shifted;
-        CGPathRelease(shifted);
-    }
-    CAShapeLayer *bottomMask = DPIvarObject(self, "bottomShadowMaskLayer");
-    if ([bottomMask isKindOfClass:CAShapeLayer.class]) {
-        CGMutablePathRef cutout = CGPathCreateMutable();
-        CGPathAddRect(cutout, NULL, bottomMask.bounds);
-        CGAffineTransform shift = CGAffineTransformMakeTranslation(20, 20);
-        CGPathAddPath(cutout, &shift, path);
-        bottomMask.path = cutout;
-        CGPathRelease(cutout);
-    }
-    NSView *rim = DPIvarObject(self, "rimHighlightView");
-    if (rim) {
-        void **slot = DPIvar(rim, "path");
-        if (slot) {
-            CGPathRef old = (CGPathRef)*slot;
-            *slot = (void *)CGPathRetain(path);
-            if (old) CGPathRelease(old);
+    DPWithoutAnimation(^{
+        shapeLayer.path = path;
+        DPShapeLayerIvar(self, "$__lazy_storage_$_gradientBorderMaskLayer").path = path;
+        CALayer *shadow = DPIvarObject(self, "$__lazy_storage_$_shadowLayer");
+        if ([shadow isKindOfClass:CALayer.class]) {
+            NSEdgeInsets *outsets = DPIvar(self, "horizontalShadowOutsets");
+            CGAffineTransform shift = CGAffineTransformMakeTranslation(outsets ? outsets->left : 0, 0);
+            CGPathRef shifted = CGPathCreateCopyByTransformingPath(path, &shift);
+            shadow.shadowPath = shifted;
+            CGPathRelease(shifted);
         }
-        CAShapeLayer *rimShape = DPIvarObject(rim, "$__lazy_storage_$_shapeLayer");
-        if ([rimShape isKindOfClass:CAShapeLayer.class]) rimShape.path = path;
-        rim.needsLayout = YES;
-    }
-    [CATransaction commit];
+        CAShapeLayer *bottomMask = DPShapeLayerIvar(self, "bottomShadowMaskLayer");
+        if (bottomMask) {
+            CGMutablePathRef cutout = CGPathCreateMutable();
+            CGPathAddRect(cutout, NULL, bottomMask.bounds);
+            CGAffineTransform shift = CGAffineTransformMakeTranslation(20, 20);
+            CGPathAddPath(cutout, &shift, path);
+            bottomMask.path = cutout;
+            CGPathRelease(cutout);
+        }
+        NSView *rim = DPIvarObject(self, "rimHighlightView");
+        if (rim) {
+            void **slot = DPIvar(rim, "path");
+            CFTypeRef old = slot ? *slot : NULL;
+            if (slot && (!old || CFGetTypeID(old) == CGPathGetTypeID())) {
+                *slot = (void *)CGPathRetain(path);
+                if (old) CFRelease(old);
+            }
+            DPShapeLayerIvar(rim, "$__lazy_storage_$_shapeLayer").path = path;
+            rim.needsLayout = YES;
+        }
+    });
     CGPathRelease(path);
 }
 
@@ -301,23 +372,25 @@ static void DPInstallCompactTabRows(void) {
     DPHook(DPDiaTabList, @selector(performDragOperation:), (IMP)DPTabList_perform);
 }
 
-static void DPCollectCompactViews(NSView *view, Class cls, NSMutableArray<NSView *> *out) {
+static void DPCollectEvery(NSView *view, Class cls, NSMutableArray<NSView *> *out) {
     if ([view isKindOfClass:cls]) [out addObject:view];
-    for (NSView *sub in view.subviews) DPCollectCompactViews(sub, cls, out);
+    for (NSView *sub in view.subviews) DPCollectEvery(sub, cls, out);
 }
 
-static NSArray<NSView *> *DPAllCompactViews(const char *className) {
+// Unlike DPFindViews, also hidden and minimized windows, so a toggle reaches every list.
+NSArray *DPEveryView(const char *className) {
     Class cls = objc_getClass(className);
     if (!cls) return @[];
     NSMutableArray<NSView *> *out = [NSMutableArray new];
-    for (NSWindow *window in NSApp.windows) DPCollectCompactViews(window.contentView, cls, out);
+    for (NSWindow *window in NSApp.windows) DPCollectEvery(window.contentView, cls, out);
     return out;
 }
 
 static void DPApplyCompactTabRows(DPPatch *patch) {
-    for (NSView *view in DPAllCompactViews(DPDiaTabListCollection)) [((NSCollectionView *)view).collectionViewLayout invalidateLayout];
-    for (NSView *shape in DPAllCompactViews(DPDiaTabShape)) shape.needsLayout = YES;
-    for (NSView *label in DPAllCompactViews(DPDiaFeatheredLabel)) {
+    for (NSCollectionView *list in DPEveryView(DPDiaTabListCollection)) [list.collectionViewLayout invalidateLayout];
+    for (NSView *cell in DPEveryView(DPDiaTabGroupCell)) cell.needsLayout = YES;
+    for (NSView *shape in DPEveryView(DPDiaTabShape)) shape.needsLayout = YES;
+    for (NSView *label in DPEveryView(DPDiaFeatheredLabel)) {
         label.needsLayout = YES;
         [label layoutSubtreeIfNeeded];
     }
@@ -336,9 +409,8 @@ static NSString *DPVerifyCompactTabRows(DPPatch *patch) {
             uint8_t *kind = DPIvar(shape, "shape");
             if (!kind || *kind != 0) continue;
             for (const char *const *name = layers; *name; name++) {
-                CAShapeLayer *layer = DPIvarObject(shape, *name);
-                if ([layer isKindOfClass:CAShapeLayer.class] && layer.path && !CGPathIsEmpty(layer.path) &&
-                    CGRectGetHeight(CGPathGetPathBoundingBox(layer.path)) > NSHeight(shape.bounds) + 0.5)
+                CAShapeLayer *layer = DPShapeLayerIvar(shape, *name);
+                if (layer.path && !CGPathIsEmpty(layer.path) && CGRectGetHeight(CGPathGetPathBoundingBox(layer.path)) > NSHeight(shape.bounds) + 0.5)
                     return @"a tab's shape is clipped by its row";
             }
         }
@@ -362,7 +434,7 @@ DP_PATCH(DPCompactTabRows) {
     .order = 77,
     .section = @"Sidebar & Tab Bar",
     .title = @"Compact Tab Rows",
-    .detail = @"Make the sidebar's tabs and folders as short as before Dia 1.57, so more fit. Choose Small for rows shorter still, with smaller titles.",
+    .detail = @"Make the sidebar’s tabs and folders as short as before Dia 1.57, so more fit. Choose Small for rows shorter still, with smaller titles.",
     .symbol = @"rectangle.compress.vertical",
     .tint = @"systemTealColor",
     .choice = @"compactTabRowsSize",
