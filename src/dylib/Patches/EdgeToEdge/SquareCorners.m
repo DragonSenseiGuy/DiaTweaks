@@ -134,7 +134,7 @@ BOOL DPBesideSidebar(NSView *container) {
 }
 
 // Weak so isolated tests that link EdgeToEdge without StdPatch/Patch.m still build.
-extern DPPatch *DPPatchNamed(NSString *key) __attribute__((weak_import));
+extern DPPatch *DPPatchNamed(NSString *key) __attribute__((weak));
 
 BOOL DPSidebarOnRightOf(NSView *container) {
     static DPPatch *onRight;
