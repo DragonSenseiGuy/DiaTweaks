@@ -133,9 +133,12 @@ BOOL DPBesideSidebar(NSView *container) {
     return NSMinX(container.frame) > DPWindowPadding + 1 && !DPChatCard(container);
 }
 
+// Weak so isolated tests that link EdgeToEdge without StdPatch/Patch.m still build.
+extern DPPatch *DPPatchNamed(NSString *key) __attribute__((weak_import));
+
 BOOL DPSidebarOnRightOf(NSView *container) {
     static DPPatch *onRight;
-    onRight = onRight ?: DPPatchNamed(@"sidebarOnRight");
+    if (!onRight && DPPatchNamed) onRight = DPPatchNamed(@"sidebarOnRight");
     NSView *superview = container.superview;
     return onRight && onRight->on && superview && NSMaxX(superview.bounds) - NSMaxX(container.frame) > DPWindowPadding + 1 && !DPChatCard(container);
 }
