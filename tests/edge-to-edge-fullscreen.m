@@ -7,6 +7,7 @@
 BOOL DPTesting = YES;
 BOOL DPPaused, DPPausedAtLaunch;
 DPPatch DPWindowCorners;
+DPPatch *DPPatchNamed(NSString *key) { return NULL; }
 CGFloat DPWindowCornerGrowth(NSWindow *window) { return 0; }
 BOOL DPAnimating(void) { return NO; }
 
