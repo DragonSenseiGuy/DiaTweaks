@@ -6,6 +6,7 @@
 
 DPPatch DPHideToolbar, DPRevealToolbarOnHover, DPShowToolbarWithSidebar, DPShowToolbarOnNewTab, DPShowToolbarWithTopTabs;
 BOOL DPBesideSidebar(NSView *view) { return NO; }
+BOOL DPSidebarOnRightOf(NSView *view) { return NO; }
 static BOOL gLittleDiaOver;
 BOOL DPLittleDiaIsOver(NSWindow *window) { return gLittleDiaOver; }
 void DPRepaintTabs(NSWindow *window) {}

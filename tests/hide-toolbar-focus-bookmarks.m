@@ -13,6 +13,7 @@ static NSPoint DPEvent_mouseLocation(NSEvent *self, SEL _cmd) { return gMouse; }
 static NSUInteger DPEvent_pressedMouseButtons(NSEvent *self, SEL _cmd) { return 0; }
 
 BOOL DPBesideSidebar(NSView *container) { return NO; }
+BOOL DPSidebarOnRightOf(NSView *container) { return NO; }
 BOOL DPLittleDiaIsOver(NSWindow *window) { return gLittleDiaOver; }
 void DPRepaintTabs(NSWindow *window) {}
 NSString *DPChoice(DPPatch *patch) { return @"dia"; }
